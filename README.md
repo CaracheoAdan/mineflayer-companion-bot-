@@ -1,95 +1,154 @@
-# Minecraft Autonomous Companion Bot (Mineflayer + Gemini AI)
+# Minecraft Autonomous Companion Bot (Mineflayer + Gemini AI + Lifelong Learning)
 
-Bot autónomo de Minecraft construido con **Node.js**, **Mineflayer**, **mineflayer-pathfinder**, **ViaProxy** (compatible con servidores **26.3** mediante traducción a `1.21.11`) y **Google Gemini** para comprensión en lenguaje natural, tool calling y aprendizaje persistente.
+Bot autónomo avanzado para Minecraft construido con **Node.js**, **Mineflayer**, **mineflayer-pathfinder**, **ViaProxy** (compatible con servidores **26.3** mediante traducción a `1.21.11`), **Google Gemini** (lenguaje natural, tool calling y auto-reflexión) y una **Consola Web de Operaciones en vivo**.
+
+Diseñado para jugar con reflejos y logística superiores a un jugador normal: aprende de su propia experiencia, construye mega-estructuras monumentales, mina diamantes de forma segura, sobrevive con MLG Water Bucket y **retoma automáticamente sus tareas incluso tras morir o reconectarse**.
 
 ---
 
-## Características principales
+## Características detalladas
 
-### Minería autónoma y expediciones largas (`lib/miner.js`)
-- Baja en **escalera segura 1x3** hasta la altura óptima del mineral (`Y=-54` diamantes/redstone, `Y=-16` oro, `Y=16` hierro, `Y=48` carbón/cobre) y realiza túneles de búsqueda sin picar nunca directo hacia abajo ni hacia lava.
-- **Verificación real en inventario**: comprueba que cada diamante/mineral valioso realmente entró al inventario; si quedó en un hueco, despeja el corredor `1x2` (cintura + cabeza) para recogerlo.
-- **Selección de herramientas encantadas**: prioriza automáticamente picos y espadas encantados (Fortuna, Eficiencia, Irrompibilidad, Reparación) y nunca pica menas con espada.
-- **Auto-crafteo en la mina**: craftea antorchas con el carbón minado y picos de repuesto cuando baja la durabilidad; guarda minerales valiosos en un cofre de seguridad cada 28 diamantes (`cofre_mina`).
-- **Escape de bedrock y hoyos**: si queda rodeado por bedrock o en un pozo, abre salida lateral, en escalera hacia arriba o en pilar vertical `1x1`.
-- **Gestión de inventario**: tira basura de bajo valor (tierra, grava, exceso de adoquín, carne podrida) cuando se llena la mochila.
+### 1. Aprendizaje Autónomo Continuo estilo Voyager (`lib/learner.js`, `lib/memory.js`, `lib/ai-brain.js`)
+- **Currículo progresivo de 8 niveles**: evalúa su equipo real y progresa solo:
+  1. `Madera y Herramientas` → 2. `Reserva de Comida` → 3. `Equipo de Hierro y Escudo` → 4. `Pico de Diamante` → 5. `Armadura de Diamante` → 6. `Obsidiana y Encantamientos` → 7. `Equipo Encantado` → 8. `Nether Ready (32+ diamantes, agua y comida)`.
+- **Auto-reflexión tras eventos (`reflectOnEvent`)**: cuando muere, se encierra en búnker, encuentra una ruta bloqueada o supera un nivel, analiza el contexto con Gemini (con límite de frecuencia y respaldo heurístico local) y guarda reglas accionables en `memory.json`.
+- **Aprendizaje estadístico real**:
+  - **Capas Y óptimas (`yLayerStats`)**: mide minerales obtenidos por pasos recorridos en cada capa `Y` y ajusta automáticamente la altura objetivo (siempre a salvo de bedrock `>= -52`).
+  - **Combate adaptativo (`combatStats`)**: registra kills, muertes y daño recibido por tipo de mob para adaptar automáticamente la táctica (`melee`, `shield_kite` o `ranged`).
+  - **Evasión activa de peligros (`dangerZones`)**: evita volver a zonas donde murió o encontró lava/rutas bloqueadas.
+  - **Rendimiento de habilidades (`skills`)**: registra tasa de éxito y duración promedio de cada rutina.
 
-### Supervivencia y combate (`bot.js`, `lib/survival.js`)
-- **Protecciones anti-muerte**: auto-comer temprano (`vida <= 16` o `hambre <= 17`), **búnker de emergencia 1x2** si baja a vida crítica (`<= 8`) o sin comida en cueva profunda, retiro táctico con escudo contra creepers, auto-tótem en mano secundaria, pociones de emergencia y cubeta de agua contra fuego.
-- **Puertas inteligentes**: abre puertas de madera y puertas de valla cerradas al caminar y las cierra 1.6s después de cruzarlas.
-- **Dormir automático de noche** si hay una cama cercana.
-- **PvP y defensa**: ataca mobs hostiles, jugadores específicos por nombre o modo PvP libre.
-- **Crafteo universal recursivo**: craftea cualquier ítem de Minecraft en español o inglés (sub-craftea tablones, palos y mesa de crafteo, y saca ingredientes faltantes de cofres cercanos) + **encantamiento automático** en mesa de encantamientos.
+### 2. Minería Autónoma Pro (`lib/miner.js`)
+- **Branch Mining profesional (ramales cada 3 bloques)**: baja en escalera segura `1x3` hasta la capa óptima (`Y = -52` diamantes/redstone, `Y = -16` oro, `Y = 16` hierro, `Y = 48` carbón/cobre) y abre pasillos paralelos cada 3 bloques para exponer ~3× más vetas.
+- **Límite duro anti-bedrock**: jamás pica hacia abajo en `Y <= -54`, ignora menas pegadas a bedrock (`Y <= -56`) y sube en escalera o pilar vertical si cae a `Y <= -55`.
+- **Doble pico inteligente**: reserva el pico con *Fortune* / mejores encantamientos exclusivamente para menas valiosas y usa un pico secundario para piedra/deepslate común. Nunca pica minerales con espada.
+- **Verificación real de drops**: confirma que cada mineral valioso entró al inventario; si quedó en un hueco, despeja el corredor `1x2` para recogerlo.
+- **Cofres de seguridad en la mina y regreso automático a casa**:
+  - Cada 28 diamantes crea un cofre temporal (`cofre_mina`) para proteger el botín.
+  - Al terminar la expedición, **pasa primero a recoger todos sus cofres temporales de la mina**, rompe el cofre vacío, sube a la superficie, viaja por tramos de 40 bloques hasta `"casa"` (sin límite de 140m) y deposita automáticamente todo en los cofres de la base.
+- **Supervivencia subterránea**: escape inmediato de asfixia por grava/arena, escudo contra lagos de lava (`isOverLava`), defensa *hit-and-run* + escudo contra Creepers en cueva, auto-crafteo de antorchas y picos de repuesto, y descarte de basura cuando se llena la mochila.
 
-### Gestión de cofres, construcción y granja (`lib/chests.js`, `lib/builder.js`, `lib/gathering.js`)
-- **Organizador por categorías**: separa cofres por `comida`, `madera`, `piedra/bloques`, `minerales`, `equipo` y `otros`, deposita el inventario del bot y craftea/coloca cofres nuevos si hacen falta.
-- **Constructor avanzado**: reemplaza bloques de un material por otro en la casa (sin tocar cofres, camas ni hornos), construye estructuras (`casa`, `torre`, `muro`, `piso`, `techo`) sacando material de cofres cercanos y aplana terreno.
-- **Granja completa**: cosecha y replanta cultivos maduros y siembra semillas en tierra arada vacía.
+### 3. Mega-Constructor Imparable y 7 Planos Monumentales (`lib/builder.js`, `lib/blueprints.js`)
+- **Casa grande de 2 pisos por defecto**: mínimo `11×11×8` (Planta Baja con entrada `2×3`, escalera interior, Entrepiso con hueco de escalera, Planta Alta con ventanas panorámicas y techo).
+- **Anclado a sus patas + cofres siempre adentro**: toma exactamente el nivel `Y` donde está parado como base del primer piso, reemplaza solo 1 capa de suelo (`Y - 1`), detecta todos los cofres/hornos/mesas/camas cercanos (radio 14) y ajusta tamaño/origen para envolverlos todos adentro sin romper ninguno.
+- **7 Mega-Construcciones monumentales (1,200 – 2,400+ bloques)**:
+  - `castillo`: fortaleza medieval `17×17` con 4 torres esquineras altas con almenas, muralla con pasarela de guardia, arco de entrada y torreón central de 2 pisos.
+  - `mansion`: mansión moderna de 3 pisos (`15×15×12`) con balcones, ventanales, escalera continua y azotea mirador.
+  - `piramide`: pirámide escalonada `21×21` con entrada monumental y cámara interior hueca con pilares.
+  - `coliseo` (`arena`): anfiteatro `21×21` con gradas en 3 niveles, arcos perimetrales y 2 entradas opuestas.
+  - `templo` (`catedral`): templo `19×13` con columnata exterior clásica, nave interior y techo a dos aguas.
+  - `rascacielos` (`faro`): torre de 5 pisos (`9×9×20`) con escalera interior y mirador superior.
+  - `fortaleza` (`muralla`): perímetro fortificado `21×21` con pasarela de arqueros y 4 torres de esquina.
+- **Modo imparable**:
+  - Ordenamiento por capa `Y` y **vecino más cercano** (`sortPlanByLayerAndProximity`) para construir 2–3× más rápido.
+  - **Andamio/pilar automático (`pillarUpTowardY`)** para alcanzar pisos altos y techos, hasta 25 pasadas de completado.
+  - Despeja automáticamente bloques que estorban (tierra, pasto, árboles, piedra) protegiendo cofres y utilidades.
+  - **Auto-recolección de materiales (`gatherMaterialForBuild`)**: si se queda sin material en inventario y cofres, busca hasta 48 bloques alrededor (e incluso excava fuera de la casa hasta llegar a la capa de piedra si está sobre llanura de tierra) y regresa a continuar la obra.
+- También soporta **reemplazo masivo de materiales** (`reemplaza madera por piedra`) y **aplanado de terreno** (`aplana`).
 
-### Memoria, auto-aprendizaje y Panel Web (`lib/memory.js`, `lib/ai-brain.js`, `lib/dashboard.js`)
-- **Memoria persistente local (`memory.json`)**: recuerda coordenadas de vetas encontradas, zonas de peligro/muerte y lecciones aprendidas que se inyectan en el cerebro de Gemini.
-- **Modo jugador autónomo (`juega solo`)**: decide solo qué necesita (comida, armadura, madera, carbón, hierro, diamantes) y progresa solo.
-- **Panel Web técnico en vivo (`http://127.0.0.1:3000`)**: telemetría en una sola pantalla (`100vh`) con vida, hambre, coordenadas, inventario en tabla, memoria, consola filtrable por categoría y caja de comandos.
+### 4. Combate Pro, Movimiento Fluido y Supervivencia (`bot.js`, `lib/survival.js`)
+- **MLG Water Bucket automático**: detecta caídas rápidas (`velocity.y < -0.62`), equipa la cubeta de agua, la coloca justo antes del impacto y la recoge al instante (**0 daño por caída**).
+- **Cubo de agua y Kit Completo de 6 herramientas obligatorio**: mantiene y craftea automáticamente **espada, pico, hacha, pala, azada y cubo con agua** (llena el cubo en la fuente de agua más cercana y jamás los deposita al vaciar inventario).
+- **Combate nivel Pro**:
+  - **Golpes críticos reales (*Jump-Crits*)**: salta y golpea justo al empezar a caer (**+50% de daño**).
+  - **Strafing lateral + escudo** contra esqueletos y saqueadores; retiro táctico + escudo contra Creepers.
+  - **Filtro de altura (`±5` bloques de `Y`) y línea de visión (`raycast`)**: ignora mobs en cuevas subterráneas o detrás de muros cerrados.
+  - **Autodefensa universal (`defendImmediateSelfThreat`)**: se defiende inmediatamente de zombies/mobs cercanos incluso mientras construye, cosecha o viaja.
+- **Movimiento fluido y destrabe universal**:
+  - `allowSprinting = true` y `scafoldingBlocks = []` (no pone tierra basura al caminar).
+  - **Auto-Jump nativo en `physicsTick`**: salta al instante contra cualquier bloque de 1 de altura bajo la cintura.
+  - **Instintos de destrabe por 3 niveles**: abrir puertas / saltar adelante → salto + strafe → pilar vertical si cae en un hoyo o picar bloque natural que obstruye.
+  - **Puertas inteligentes**: abre puertas/vallas al pasar y las cierra 1.6s después.
+  - **Casa automática en la cama**: cada vez que duerme en una cama (o reaparece tras morir), actualiza automáticamente el waypoint `"casa"` a esa cama.
+- **Tareas persistentes tras morir o reconectar (`activeUserTask`)**: al revivir, primero va a recoger su loot en `ultima_muerte` (si está a ≤ 80m), se re-equipa y **retoma automáticamente** la construcción, minería o tarea que estaba haciendo.
+
+### 5. Blindaje Global Anti-Congelamiento (`bot.js`)
+- **Timeouts globales en `bot.once('login')`** aplicados a todos los módulos: `bot.pathfinder.goto` (`16s`), `bot.placeBlock` (`4s`), `bot.craft` (`7.5s`) y `digWithTimeout` dinámico en minería.
+- **Watchdog de actividad y `isBusyAction`**: libera automáticamente candados trabados (>18s), reinicia tareas congeladas (>75s) y reconecta si el socket con ViaProxy queda en silencio >30s.
+- **Protección contra saturación de ViaProxy**: lock de no-solapamiento (`isMainTickRunning`) en el loop principal, `try/catch` en `tick_end` y *backoff* exponencial en reconexiones (hasta 30s).
+
+### 6. Gestión de Cofres, Granja y Base (`lib/chests.js`, `lib/gathering.js`, `lib/survival.js`)
+- **Organizador inteligente por categorías**: clasifica cofres en `comida`, `madera`, `piedra`, `minerales`, `equipo` y `otros`, deposita excedentes conservando el kit de 6 herramientas + armadura + comida, y craftea cofres nuevos si se llenan.
+- **Crafteo universal recursivo**: acepta nombres en español o inglés, sub-craftea ingredientes (troncos → tablones → palos → mesa) y extrae materiales faltantes de cofres cercanos.
+- **Encantamiento automático** en mesa de encantamientos, **hornos automáticos**, **granja/cosecha/siembra**, **caza y reproducción de animales**, **patrullaje de base** y **comercio con aldeanos**.
+
+### 7. Consola Web de Operaciones en Vivo (`lib/dashboard.js` — `http://127.0.0.1:3000`)
+Interfaz de pantalla completa (`100vh`) en 3 columnas con 6 pestañas:
+- **`CONSOLE`**: logs en vivo filtrables por categoría (`MINING`, `CHESTS`, `COMBAT`, `AI`, `CHAT`, `ERR`), búsqueda, pausa y caja de comandos.
+- **`MINIMAP`**: mapa topográfico estilo Minecraft con biomas/terreno real, **zoom independiente con rueda del mouse**, arrastre (*pan*), rastro del bot, menas, cofres, lava, mobs y **doble clic para caminar** a cualquier coordenada.
+- **`PLAYERS & MOBS`**: jugadores online (ping, distancia, Follow/PvP) y entidades cercanas.
+- **`WORLD & CHAT`**: gráfica en vivo de TPS y diamantes/hora, luz, ciclo día/noche, gestor CRUD de Waypoints y chat directo del servidor.
+- **`BRAIN`**: árbol visual del currículo Voyager (8 niveles `DONE`/`ACTIVE`/`LOCKED`), reglas y reflexiones aprendidas (con botón `Del` y `Reflect Now`), tácticas de combate aprendidas por mob, zonas peligrosas y botón **`Start Auto-Learn Mode`**.
+- **`CONTROL`**: pad manual W/A/S/D + Jump/Sneak/Attack/Eat/Patrol/Trade.
+- **Inventario interactivo**: durabilidad visual de armadura/herramientas y botón **`Drop`** de 1 clic junto a cada ítem para soltar stacks al instante.
 
 ---
 
 ## Arquitectura del proyecto
 
 ```text
-├── bot.js               # Núcleo del bot, eventos, combate, supervivencia y comandos
-├── start-bot.ps1        # Arranca ViaProxy (si no corre) y el bot automáticamente
+├── bot.js               # Núcleo del bot, blindaje global, combate pro, MLG, auto-jump y tareas persistentes
+├── start-bot.ps1        # Arranca ViaProxy (si no corre) y ejecuta bot.js automáticamente
 ├── start-proxy.ps1      # Arranca ViaProxy leyendo variables desde .env
-├── .env.example         # Plantilla de configuración (copiar a .env)
+├── .env.example         # Plantilla de configuración (copiar a .env, nunca subir .env)
 └── lib/
-    ├── ai-brain.js      # Integración con Gemini (Tool Calling JSON + reflexión)
-    ├── builder.js       # Reemplazo de bloques, construcción de estructuras y aplanado
-    ├── chests.js        # Organizador de cofres por categorías y depósito rápido
-    ├── dashboard.js     # Consola y telemetría web local en tiempo real
+    ├── ai-brain.js      # Integración con Google Gemini (Tool Calling JSON + reflexión)
+    ├── blueprints.js    # 7 mega-construcciones monumentales (castillo, mansión, pirámide, coliseo, templo, rascacielos, fortaleza)
+    ├── builder.js       # Constructor imparable (casa 2 pisos, andamios, auto-recolección, reemplazo y aplanado)
+    ├── chests.js        # Organizador de cofres por categorías y depósito inteligente
+    ├── dashboard.js     # Consola Web de Operaciones en tiempo real (6 pestañas + Drop de inventario)
     ├── gathering.js     # Caza, reproducción de animales, túneles y refugio rápido
-    ├── memory.js        # Memoria persistente de vetas, peligros y lecciones
-    ├── miner.js         # Minería autónoma, verificación de drops y escape de bedrock
+    ├── learner.js       # Motor de aprendizaje continuo, auto-reflexión y currículo Voyager de 8 niveles
+    ├── memory.js        # Memoria persistente local (vetas, capas Y, combate, peligros, lecciones y skills)
+    ├── miner.js         # Minería autónoma (branch mining, doble pico, cofres seguros, anti-bedrock y regreso a casa)
     ├── survival.js      # Crafteo recursivo, hornos, cofres y encantamientos
-    └── waypoints.js     # Guardado local de coordenadas (casa, muerte, cofre_mina)
+    └── waypoints.js     # Guardado local de coordenadas (casa, ultima_muerte, cofre_mina, personalizados)
 ```
 
 ---
 
-## Instalación y uso
+## Instalación y configuración
 
 ### Requisitos
 - **Node.js 20+**
 - **Java 21+** (para ViaProxy, si tu servidor es versión `26.3`)
 - **ViaProxy**: descarga el `.jar` más reciente desde [ViaProxy Releases](https://github.com/ViaVersion/ViaProxy/releases) y colócalo en la raíz del proyecto.
 
-### Configuración
-1. Instala las dependencias:
+### Pasos
+1. Instala dependencias:
    ```bash
    npm install
    ```
-2. Crea tu archivo `.env` copiando `.env.example`:
+2. Crea tu archivo `.env` a partir de la plantilla:
    ```powershell
    Copy-Item .env.example .env
    ```
-3. Edita `.env` con la dirección de tu servidor (`PROXY_TARGET_ADDRESS`) y, opcionalmente, tu `GEMINI_API_KEY`.
-4. Inicia el bot y el proxy:
+3. Configura las variables en `.env`:
+   - `PROXY_TARGET_ADDRESS`: dirección `host:puerto` de tu servidor Minecraft.
+   - `PROXY_TARGET_VERSION`: versión del servidor (ej. `26.3`).
+   - `BOT_USERNAME`: nombre del bot en el servidor.
+   - `GEMINI_API_KEY`: clave de Google Gemini (opcional; habilita lenguaje natural y reflexiones con IA).
+   - `ALLOWED_PLAYERS`: lista separada por comas de jugadores autorizados a darle órdenes (vacío = cualquiera).
+4. Inicia el proxy y el bot:
    ```powershell
    .\start-bot.ps1
    ```
-5. Abre el panel web en tu navegador: **`http://127.0.0.1:3000`**.
+5. Abre la Consola Web en **`http://127.0.0.1:3000`**.
 
 ---
 
-## Comandos principales en el chat
+## Guía rápida de comandos en el chat
 
-Por defecto el bot **ignora las pláticas normales entre jugadores** para no interrumpir su trabajo. Llámalo con `gemini ...`, `bot ...` o `!comando` (desde el Panel Web no hace falta prefijo):
+Por defecto el bot responde únicamente cuando lo llamas con **`gemini ...`**, **`bot ...`** o **`!comando`** (desde el Panel Web no requiere prefijo):
 
-| Categoría | Ejemplos |
+| Categoría | Comandos de ejemplo |
 |---|---|
-| Minería | `!mina 32 diamantes`, `!mina carbon`, `!mina hierro`, `!tala madera` |
-| Cofres | `!ordena los cofres por tipo de items`, `!guarda todo lo de tu inventario en los cofres`, `!traeme hierro` |
-| Crafteo y encantamientos | `!craftea pantalon de hierro`, `!crea las piezas de armadura que te faltan`, `!encanta` |
-| Construcción | `!remplaza toda la madera de la casa por piedra`, `!construye una casa de piedra`, `!aplana` |
-| Granja y base | `!cultiva`, `!ponte a trabajar`, `!cocina`, `!duerme`, `!guarda casa`, `!ve a casa` |
-| Combate y PvP | `!ataca a <jugador>`, `!modo pvp`, `!pelea conmigo`, `!pacifico` |
-| Autonomía y control | `!juega solo`, `!que has aprendido`, `!estado`, `!para` |
-| Modo de escucha | `gemini escucha todo` / `gemini solo cuando te llame` |
+| Minería | `!mina 32 diamantes`, `!mina hierro`, `!mina carbon`, `!mina obsidiana`, `!tala madera` |
+| Mega-Construcciones | `!construye una casa`, `!construye un castillo`, `!construye una mansion`, `!construye una piramide`, `!construye un coliseo`, `!construye un templo`, `!construye un rascacielos`, `!construye una fortaleza` |
+| Edición de terreno | `!remplaza madera por piedra`, `!aplana`, `!construye una torre de piedra` |
+| Herramientas y Crafteo | `!crea tus herramientas`, `!craftea pantalon de hierro`, `!crea las piezas de armadura que te faltan`, `!encanta` |
+| Cofres e Inventario | `!ordena cofres`, `!guarda todo`, `!traeme hierro`, `!dame diamante`, `!dame tierra` |
+| Base y Waypoints | `!duerme`, `!guarda casa`, `!ve a casa`, `!ve por tu loot`, `!ponte a trabajar`, `!patrulla`, `!tradea`, `!cultiva`, `!cocina` |
+| Aprendizaje Autónomo | `!aprende solo` (`!juega solo`), `!progreso`, `!que has aprendido` |
+| Combate y PvP | `!ataca a <jugador>`, `!modo pvp`, `!pelea conmigo`, `!pacifico`, `!sigueme` |
+| Control y Escucha | `!para`, `!estado`, `gemini escucha todo`, `gemini solo cuando te llame` |
