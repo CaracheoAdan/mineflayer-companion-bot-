@@ -1,0 +1,28 @@
+# Secretos y configuración local (NUNCA subir a GitHub)
+.env
+.env.*
+!.env.example
+
+# Dependencias de Node.js
+node_modules/
+
+# Binarios, plugins y configuraciones locales de ViaProxy
+ViaProxy*.jar
+jars/
+plugins/
+viabedrock/
+via*.yml
+saves.json
+
+# Logs y datos personales de partidas (coordenadas, memoria, waypoints)
+logs/
+*.log
+*.log.gz
+memory.json
+waypoints.json
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
