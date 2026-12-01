@@ -40,6 +40,12 @@ const BOT_CONFIG = {
 }
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || ''
+const ALLOWED_PLAYERS = new Set(
+  String(process.env.ALLOWED_PLAYERS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+)
 const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite', 'gemini-3.8-flash']
 const chatHistory = []
 let lastAiReplyAt = 0
@@ -62,7 +68,7 @@ const NON_COMBAT_ENTITY_NAMES = new Set([
   // Mobs aliados / útiles que nunca debe atacar
   'iron_golem', 'copper_golem', 'snow_golem', 'villager', 'wandering_trader',
   'wolf', 'cat', 'ocelot', 'parrot', 'horse', 'skeleton_horse', 'zombie_horse', 'donkey', 'mule', 'llama',
-  'trader_llama', 'camel', 'allay', 'axolotl', 'sniffer', 'armadillo', 'happy_ghast'
+  'trader_llama', 'camel', 'allay', 'axolotl', 'sniffer', 'armadillo', 'happy_ghast', 'bat'
 ])
 
 const HOSTILE_MOB_NAMES = new Set([
@@ -352,6 +358,204 @@ async function tryEmergencyTotemAndPotion() {
   } finally {
     isBusyAction = false
   }
+}
+
+let lastEssentialsCheckAt = 0
+async function autoMaintainEssentials(force = false) {
+  if (!bot || !bot.entity || !bot.registry?.itemsByName) return false
+  if (isBusyAction || bot.currentWindow || bot.targetDigBlock) return false
+  if (!force && (currentMode !== 'guard' || currentEnemyId !== null)) return false
+  const now = Date.now()
+  if (!force && now - lastEssentialsCheckAt < 25000) return false
+  lastEssentialsCheckAt = now
+
+  const inv = bot.inventory.items()
+  const countName = (n) => inv.filter((i) => i.name === n).reduce((a, b) => a + b.count, 0)
+  const hasWood = inv.some((i) => i.name.endsWith('_log') || i.name.endsWith('_stem') || i.name.endsWith('_planks') || i.name === 'stick')
+
+  // 1. Pan automático si tiene trigo y poca comida
+  const foodCount = inv
+    .filter((i) => Boolean(bot.registry?.foodsByName?.[i.name]) && i.name !== 'rotten_flesh')
+    .reduce((a, b) => a + b.count, 0)
+  if (foodCount < 8 && countName('wheat') >= 3) {
+    console.log('[Auto-Equipo] Poca comida y traigo trigo, crafteando pan...')
+    await survival.craftItem('bread', Math.min(4, Math.floor(countName('wheat') / 3)), null)
+    return true
+  }
+
+  // 2. Antorchas automáticas si trae < 8 y tiene carbón + madera
+  if (countName('torch') < 8 && (countName('coal') >= 2 || countName('charcoal') >= 2) && hasWood) {
+    console.log('[Auto-Equipo] Pocas antorchas, crafteando más automáticamente...')
+    await survival.craftItem('torch', 4, null)
+    return true
+  }
+
+  // 3. Espada automática si no trae ninguna
+  const hasSword = inv.some((i) => i.name.endsWith('_sword'))
+  if (!hasSword && hasWood && (countName('diamond') >= 2 || countName('iron_ingot') >= 2 || countName('cobblestone') >= 2)) {
+    const swordName = countName('diamond') >= 2 ? 'diamond_sword' : countName('iron_ingot') >= 2 ? 'iron_sword' : 'stone_sword'
+    console.log(`[Auto-Equipo] Sin espada, crafteando ${swordName}...`)
+    await survival.craftItem(swordName, 1, null)
+    await equipBestWeapon()
+    return true
+  }
+
+  // 4. Escudo automático si no trae escudo ni tótem en mano secundaria
+  const offhand = bot.inventory.slots[45]
+  const hasShieldOrTotem = Boolean(
+    (offhand && (offhand.name === 'shield' || offhand.name === 'totem_of_undying')) ||
+    inv.some((i) => i.name === 'shield' || i.name === 'totem_of_undying')
+  )
+  if (!hasShieldOrTotem && countName('iron_ingot') >= 1 && hasWood) {
+    console.log('[Auto-Equipo] Sin escudo, crafteando shield...')
+    const ok = await survival.craftItem('shield', 1, null)
+    if (ok) await equipBestArmorAndOffhand()
+    return true
+  }
+
+  // 5. Pico automático si no trae ninguno
+  const hasPick = inv.some((i) => i.name.endsWith('_pickaxe'))
+  if (!hasPick && hasWood && (countName('diamond') >= 3 || countName('iron_ingot') >= 3 || countName('cobblestone') >= 3)) {
+    const pickName = countName('diamond') >= 3 ? 'diamond_pickaxe' : countName('iron_ingot') >= 3 ? 'iron_pickaxe' : 'stone_pickaxe'
+    console.log(`[Auto-Equipo] Sin pico, crafteando ${pickName}...`)
+    await survival.craftItem(pickName, 1, null)
+    return true
+  }
+
+  // 6. Armadura faltante si tiene diamantes o hierro suficientes
+  const missingArmorSlots = [5, 6, 7, 8].filter((s) => !bot.inventory.slots[s])
+  if (missingArmorSlots.length > 0 && (countName('diamond') >= 4 || countName('iron_ingot') >= 4)) {
+    console.log('[Auto-Equipo] Faltan piezas de armadura, crafteando automáticamente...')
+    await survival.craftMissingArmor(null)
+    return true
+  }
+
+  return false
+}
+
+async function startPatrolMode() {
+  stopCurrentTasks('guard')
+  const myToken = taskCancelToken
+  const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+  const homeWp = waypoints.getWaypoint('casa')
+  const center = (homeWp && (!homeWp.dimension || homeWp.dimension === dim))
+    ? new Vec3(homeWp.x, homeWp.y, homeWp.z)
+    : bot.entity.position.floored()
+
+  const patrolPoints = [
+    center.offset(10, 0, 0),
+    center.offset(0, 0, 10),
+    center.offset(-10, 0, 0),
+    center.offset(0, 0, -10)
+  ]
+  bot.chat(`¡Modo patrulla activado alrededor de ${formatCoords(center)} vos! Di "para" para detenerme.`)
+  console.log(`[Patrulla] Iniciando patrulla perimetral en ${formatCoords(center)}...`)
+
+  let idx = 0
+  while (myToken === taskCancelToken && currentMode === 'guard' && bot && bot._client && bot._client.state === 'play') {
+    if (currentEnemyId === null && !isBusyAction) {
+      const target = patrolPoints[idx % patrolPoints.length]
+      idx++
+      try {
+        bot.pathfinder.setMovements(safeMovements)
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(target.x, target.y, target.z, 2)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 9000))
+        ])
+      } catch (_) {}
+      if (autoTorchEnabled) {
+        await survival.tryAutoPlaceTorch()
+      }
+    }
+    await sleep(2200)
+  }
+}
+
+async function inspectAndTradeVillagers() {
+  if (!bot || !bot.entity) return
+  const villagers = Object.values(bot.entities || {})
+    .filter((e) => e && e.name === 'villager' && e.position && bot.entity.position.distanceTo(e.position) <= 18)
+    .sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position))
+
+  if (!villagers.length) {
+    bot.chat('No veo ningún aldeano en 18 bloques vos.')
+    return
+  }
+
+  stopCurrentTasks('idle')
+  const myToken = taskCancelToken
+  let traded = 0
+  const offersSummary = []
+
+  try {
+    for (const v of villagers.slice(0, 4)) {
+      if (myToken !== taskCancelToken) return
+      try {
+        bot.pathfinder.setMovements(safeMovements)
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(v.position.x, v.position.y, v.position.z, 2)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
+        ])
+        const villager = await bot.openVillager(v)
+        try {
+          const trades = villager.trades || []
+          for (let i = 0; i < trades.length; i++) {
+            const tr = trades[i]
+            if (!tr || tr.tradeDisabled) continue
+            const in1 = tr.inputItem1?.name || ''
+            const out = tr.outputItem?.name || ''
+            if (out === 'enchanted_book' || out === 'emerald' || out.includes('diamond')) {
+              offersSummary.push(`${in1}->${out}`)
+            }
+            // Tradea automáticamente palos/papel/trigo/carbón por esmeraldas si trae suficientes
+            if (out === 'emerald' && ['stick', 'paper', 'wheat', 'coal'].includes(in1)) {
+              const have = bot.inventory.items().filter((it) => it.name === in1).reduce((a, b) => a + b.count, 0)
+              const req = tr.inputItem1?.count || 99
+              if (have >= req && tr.maximumNbTradeUses > tr.nbTradeUses) {
+                try {
+                  await bot.trade(villager, i, 1)
+                  traded++
+                  await sleep(250)
+                } catch (_) {}
+              }
+            }
+          }
+        } finally {
+          try { villager.close() } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    if (myToken === taskCancelToken) {
+      const sample = [...new Set(offersSummary)].slice(0, 4).join(', ')
+      bot.chat(
+        traded > 0
+          ? `¡Chulo vos! Hice ${traded} intercambio(s) con aldeanos${sample ? ` (ofertas: ${sample})` : ''}.`
+          : sample
+            ? `Revisé los aldeanos cercanos, ofrecen: ${sample}.`
+            : 'Revisé los aldeanos cercanos pero no tenían intercambios disponibles con lo que traigo.'
+      )
+    }
+  } finally {
+    if (myToken === taskCancelToken) currentMode = 'guard'
+  }
+}
+
+async function ensureNetherGoldArmor() {
+  if (!bot || !bot.game || !String(bot.game.dimension).includes('nether')) return
+  const wornGold = [5, 6, 7, 8].some((s) => bot.inventory.slots[s]?.name?.startsWith('golden_'))
+  if (wornGold) return
+  const goldPiece = bot.inventory.items().find((i) =>
+    i.name === 'golden_boots' || i.name === 'golden_helmet' || i.name === 'golden_leggings' || i.name === 'golden_chestplate'
+  )
+  if (!goldPiece) return
+  const dest = goldPiece.name.endsWith('_helmet') ? 'head'
+    : goldPiece.name.endsWith('_chestplate') ? 'torso'
+      : goldPiece.name.endsWith('_leggings') ? 'legs' : 'feet'
+  try {
+    await bot.equip(goldPiece, dest)
+    console.log(`[Nether] Equipé ${goldPiece.name} para evitar ataques de Piglins.`)
+  } catch (_) {}
 }
 
 let lastAutoSleepAt = 0
@@ -2065,6 +2269,12 @@ async function executeAiAction(action, username) {
     case 'enchant':
       await survival.enchantGearAtNearestTable()
       break
+    case 'patrol':
+      startPatrolMode()
+      break
+    case 'trade':
+      await inspectAndTradeVillagers()
+      break
     default:
       console.log(`[IA] Acción desconocida ignorada: ${action.name}`)
   }
@@ -2106,6 +2316,9 @@ async function handleChatMessage(username, rawMessage) {
   console.log(`[Chat] <${username}> ${rawMessage}`)
 
   const fromPanel = username === 'PanelWeb'
+  if (!fromPanel && ALLOWED_PLAYERS.size > 0 && !ALLOWED_PLAYERS.has(String(username || '').toLowerCase())) {
+    return
+  }
   const trimmedRaw = String(rawMessage || '').trim()
   const startsWithBang = trimmedRaw.startsWith('!')
   const mentionsBot = /\b(gemini|gemi|bot)\b/.test(rawNorm)
@@ -2152,6 +2365,14 @@ async function handleChatMessage(username, rawMessage) {
   // 3. Ayuda
   if (/\b(que traes|inventario|como vas|estado|tu vida|cuanta vida)\b/.test(text)) {
     reportStatusAndInventory()
+    return
+  }
+  if (/\b(patrulla|patrullar|vigila la casa|cuida los alrededores)\b/.test(text)) {
+    startPatrolMode()
+    return
+  }
+  if (/\b(tradea|tradear|comercia|aldeanos|intercambia)\b/.test(text)) {
+    await inspectAndTradeVillagers()
     return
   }
   if (/\b(encanta|encantar|encantamiento|encantamientos)\b/.test(text)) {
@@ -2347,11 +2568,16 @@ async function handleChatMessage(username, rawMessage) {
       return
     }
   }
-  if (/(craftea|fabrica|hazme|hazte|crea|arma).*(armadura|piezas de armadura)/.test(text)) {
+  if (/(preparate|armate bien|equipate bien|hazte todo lo que necesites)/.test(text)) {
+    bot.chat('¡Va pue! Reviso qué me falta (armadura, espada, escudo, pico, antorchas, pan) y me lo crafteo...')
+    await autoMaintainEssentials(true)
+    return
+  }
+  if (/(craftea|fabrica|hazme|hazte|crea|create|crearte|arma).*(armadura|piezas de armadura)/.test(text)) {
     await survival.craftMissingArmor(username)
     return
   }
-  const craftMatch = text.match(/\b(?:craftea|fabrica|hazme|hazte|crea)\s+(?:(\d+)\s+)?(?:un |una |unos |unas |el |la |los |las )?([a-z0-9_ ]+)/)
+  const craftMatch = text.match(/\b(?:craftea|fabrica|hazme|hazte|crea|create|crearte)\s+(?:(\d+)\s+)?(?:un |una |unos |unas |el |la |los |las )?([a-z0-9_ ]+)/)
   if (craftMatch && !/(puente|casita|refugio|casa|torre|muro|pared|piso|plataforma|techo)/.test(text)) {
     const qty = craftMatch[1] ? Number(craftMatch[1]) : 1
     const itemQuery = craftMatch[2].trim()
@@ -2675,6 +2901,17 @@ function startBot() {
     }
   })
 
+  bot.on('physicsTick', () => {
+    tpsTicksCount++
+    const now = Date.now()
+    if (now - lastTpsSampleAt >= 2000) {
+      const elapsedSec = (now - lastTpsSampleAt) / 1000
+      estimatedTps = Math.min(20, tpsTicksCount / elapsedSec)
+      tpsTicksCount = 0
+      lastTpsSampleAt = now
+    }
+  })
+
   bot.on('chat', (username, message) => {
     if (username === bot.username) return
     handleChatMessage(username, message).catch((err) => {
@@ -2711,7 +2948,9 @@ function startBot() {
       checkAntiStuckWhileMoving().catch(() => {})
       tryExtinguishFireWithWater().catch(() => {})
       tryEmergencyTotemAndPotion().catch(() => {})
+      ensureNetherGoldArmor().catch(() => {})
       tryAutoSleepAtNight().catch(() => {})
+      autoMaintainEssentials(false).catch(() => {})
       // Supervivencia global: comer automáticamente a partir de vida <= 16 o hambre <= 17
       const isDiggingNow = Boolean(bot && (bot.targetDigBlock || bot.pathfinder?.isMining()))
       if (bot && bot.entity && !isBusyAction && !bot.currentWindow && (!isDiggingNow || bot.health <= 10) && (bot.health <= 16 || bot.food <= 17)) {
@@ -2780,10 +3019,164 @@ process.on('uncaughtException', (err) => {
   console.error('[Error no controlado]:', err && err.stack ? err.stack : err)
 })
 
+const serverChatFeed = []
+const botTrail = []
+const metricsHistory = []
+const sessionStartedAt = Date.now()
+let lastMetricSampleAt = 0
+let lastTpsSampleAt = Date.now()
+let tpsTicksCount = 0
+let estimatedTps = 20.0
+let radarCache = { ts: 0, ores: [], chests: [], lava: [] }
+
+function pushServerChat(sender, text) {
+  const ts = new Date().toLocaleTimeString('es-MX', { hour12: false })
+  serverChatFeed.push({ ts, sender, text: String(text || '') })
+  if (serverChatFeed.length > 80) serverChatFeed.shift()
+}
+
+function getItemDurabilityInfo(item) {
+  if (!item) return null
+  const name = item.name || ''
+  let maxDur = item.maxDurability || 0
+  if (!maxDur) {
+    if (name.includes('netherite_')) maxDur = name.includes('helmet') ? 407 : name.includes('chestplate') ? 592 : name.includes('leggings') ? 555 : name.includes('boots') ? 481 : 2031
+    else if (name.includes('diamond_')) maxDur = name.includes('helmet') ? 363 : name.includes('chestplate') ? 528 : name.includes('leggings') ? 495 : name.includes('boots') ? 429 : 1561
+    else if (name.includes('iron_')) maxDur = name.includes('helmet') ? 165 : name.includes('chestplate') ? 240 : name.includes('leggings') ? 225 : name.includes('boots') ? 195 : 250
+    else if (name.includes('golden_')) maxDur = 77
+    else if (name.includes('stone_')) maxDur = 131
+    else if (name === 'shield') maxDur = 336
+  }
+  if (!maxDur) return null
+  let used = typeof item.durabilityUsed === 'number' ? item.durabilityUsed : 0
+  if (!used && Array.isArray(item.components)) {
+    const dmg = item.components.find((c) => c && c.type === 'damage')
+    if (dmg && typeof dmg.data === 'number') used = dmg.data
+  }
+  const left = Math.max(0, maxDur - used)
+  return { name, left, max: maxDur, pct: Math.round((left / maxDur) * 100) }
+}
+
+function blockToMapColor(name, isWall = false) {
+  if (!name || name === 'air' || name === 'cave_air') return null
+  if (name.includes('lava')) return '#f97316'
+  if (name.includes('water')) return '#2563eb'
+  if (name.includes('diamond_ore')) return '#22d3ee'
+  if (name.includes('emerald_ore')) return '#10b981'
+  if (name.includes('gold_ore')) return '#facc15'
+  if (name.includes('iron_ore')) return '#d6b28d'
+  if (name.includes('coal_ore')) return '#334155'
+  if (name.includes('redstone_ore')) return '#ef4444'
+  if (name.includes('lapis_ore')) return '#3b82f6'
+  if (name.includes('chest') || name === 'barrel') return '#d97706'
+  if (name.includes('bedrock')) return '#0f172a'
+  if (name.includes('deepslate')) return isWall ? '#1e2430' : '#333c4d'
+  if (name.includes('grass_block')) return '#4d8b31'
+  if (name.includes('leaves')) return '#2f6b27'
+  if (name.includes('dirt') || name.includes('mud') || name.includes('farmland')) return '#7c5638'
+  if (name.includes('sand')) return '#d6c68b'
+  if (name.includes('snow') || name.includes('ice')) return '#cbd5e1'
+  if (name.includes('log') || name.includes('planks') || name.includes('wood') || name.includes('door')) return '#9a6b3e'
+  if (name.includes('stone') || name.includes('cobble') || name.includes('andesite') || name.includes('diorite') || name.includes('granite') || name.includes('tuff')) {
+    return isWall ? '#3b4252' : '#5b6475'
+  }
+  return isWall ? '#2b3240' : '#4b5563'
+}
+
+function getRadarBlocksCached() {
+  const now = Date.now()
+  if (now - radarCache.ts < 2000 || !bot || !bot.entity || !bot.registry?.blocksByName) {
+    return radarCache
+  }
+  const bPos = bot.entity.position.floored()
+  const pickIds = (names) => names.map((n) => bot.registry.blocksByName[n]?.id).filter((id) => id !== undefined)
+  const oreIds = pickIds(['diamond_ore', 'deepslate_diamond_ore', 'iron_ore', 'deepslate_iron_ore', 'gold_ore', 'deepslate_gold_ore', 'coal_ore', 'deepslate_coal_ore', 'ancient_debris'])
+  const chestIds = pickIds(['chest', 'trapped_chest', 'barrel', 'ender_chest'])
+  const lavaIds = pickIds(['lava'])
+
+  const toRel = (positions, kind) => positions
+    .filter((p) => Math.abs(p.y - bPos.y) <= 10)
+    .map((p) => {
+      const blk = bot.blockAt(p)
+      return { dx: Math.round(p.x - bPos.x), dy: Math.round(p.y - bPos.y), dz: Math.round(p.z - bPos.z), name: blk?.name || kind }
+    })
+
+  let hasRoof = false
+  for (let ry = 3; ry <= 10; ry++) {
+    const rb = bot.blockAt(bPos.offset(0, ry, 0))
+    if (rb && rb.boundingBox === 'block') { hasRoof = true; break }
+  }
+
+  const R = 24
+  const tiles = []
+  for (let dz = -R; dz <= R; dz++) {
+    for (let dx = -R; dx <= R; dx++) {
+      let color = null
+      let elev = 0
+      if (hasRoof) {
+        const atHead = bot.blockAt(bPos.offset(dx, 1, dz))
+        const atFeet = bot.blockAt(bPos.offset(dx, 0, dz))
+        const atFloor = bot.blockAt(bPos.offset(dx, -1, dz))
+        if (atFeet && (atFeet.name === 'lava' || atFeet.name === 'flowing_lava')) {
+          color = '#f97316'
+        } else if (atHead && atHead.boundingBox === 'block') {
+          color = blockToMapColor(atHead.name, true)
+          elev = 1
+        } else if (atFeet && atFeet.boundingBox === 'block') {
+          color = blockToMapColor(atFeet.name, true)
+        } else if (atFloor && atFloor.name && atFloor.name !== 'air') {
+          color = blockToMapColor(atFloor.name, false)
+          elev = -1
+        } else {
+          for (let dy = -2; dy >= -5; dy--) {
+            const below = bot.blockAt(bPos.offset(dx, dy, dz))
+            if (below && below.name && below.name !== 'air' && below.name !== 'cave_air') {
+              color = blockToMapColor(below.name, false)
+              elev = -2
+              break
+            }
+          }
+        }
+      } else {
+        for (let dy = 8; dy >= -8; dy--) {
+          const blk = bot.blockAt(bPos.offset(dx, dy, dz))
+          if (blk && blk.name && blk.name !== 'air' && blk.name !== 'cave_air') {
+            color = blockToMapColor(blk.name, false)
+            elev = dy > 1 ? 1 : dy < -1 ? -1 : 0
+            break
+          }
+        }
+      }
+      if (color) tiles.push([dx, dz, color, elev])
+    }
+  }
+
+  radarCache = {
+    ts: now,
+    gridR: R,
+    originX: bPos.x,
+    originY: bPos.y,
+    originZ: bPos.z,
+    caveMode: hasRoof,
+    tiles,
+    ores: oreIds.length ? toRel(bot.findBlocks({ matching: oreIds, maxDistance: 24, count: 35 }), 'ore') : [],
+    chests: chestIds.length ? toRel(bot.findBlocks({ matching: chestIds, maxDistance: 24, count: 25 }), 'chest') : [],
+    lava: lavaIds.length ? toRel(bot.findBlocks({ matching: lavaIds, maxDistance: 22, count: 30 }), 'lava') : []
+  }
+  return radarCache
+}
+
 const origConsoleLog = console.log.bind(console)
 const origConsoleError = console.error.bind(console)
 console.log = (...args) => {
-  pushLog(args.map(String).join(' '))
+  const line = args.map(String).join(' ')
+  pushLog(line)
+  if (line.startsWith('[Chat] <')) {
+    const m = line.match(/^\[Chat\] <([^>]+)> (.*)$/)
+    if (m) pushServerChat(m[1], m[2])
+  } else if (line.startsWith('[Bot] ')) {
+    pushServerChat(BOT_CONFIG.username, line.slice(6))
+  }
   return origConsoleLog(...args)
 }
 console.error = (...args) => {
@@ -2801,14 +3194,28 @@ startDashboardServer({
         health: 0,
         food: 0,
         mode: currentMode,
-        position: 'Desconectado',
+        position: 'Offline',
         dimension: '-',
         xpLevel: 0,
         armor: [],
+        equipment: [],
         inventory: [],
+        players: [],
+        entities: [],
+        radar: { ores: [], chests: [], lava: [], trail: [], yaw: 0 },
+        world: { timeOfDay: 0, isNight: false, weather: '-', light: 0, tps: 0, diamondsPerHour: 0, sessionDiamonds: 0 },
+        waypoints: waypoints.listWaypoints(),
+        chat: serverChatFeed,
         memorySummary: memory.buildMemorySummaryForAI()
       }
     }
+
+    const pos = bot.entity.position
+    if (!botTrail.length || Math.hypot(pos.x - botTrail[botTrail.length - 1].x, pos.z - botTrail[botTrail.length - 1].z) >= 1.5) {
+      botTrail.push({ x: Math.round(pos.x), z: Math.round(pos.z) })
+      if (botTrail.length > 60) botTrail.shift()
+    }
+
     const counts = new Map()
     for (const it of bot.inventory.items()) {
       counts.set(it.name, (counts.get(it.name) || 0) + it.count)
@@ -2816,17 +3223,114 @@ startDashboardServer({
     const inventory = [...counts.entries()]
       .sort((a, b) => b[1] - a[1])
       .map(([name, count]) => ({ name, count }))
+
     const armor = [5, 6, 7, 8].map((s) => bot.inventory.slots[s]?.name).filter(Boolean)
+
+    const bestPick = PICKAXE_PRIORITY.map((n) => bot.inventory.items().find((i) => i.name === n)).find(Boolean)
+    const bestSword = WEAPON_PRIORITY.map((n) => bot.inventory.items().find((i) => i.name === n)).find(Boolean)
+    const equipment = [
+      { slot: 'HEAD', info: getItemDurabilityInfo(bot.inventory.slots[5]) },
+      { slot: 'CHEST', info: getItemDurabilityInfo(bot.inventory.slots[6]) },
+      { slot: 'LEGS', info: getItemDurabilityInfo(bot.inventory.slots[7]) },
+      { slot: 'FEET', info: getItemDurabilityInfo(bot.inventory.slots[8]) },
+      { slot: 'PICK', info: getItemDurabilityInfo(bestPick) },
+      { slot: 'WEAPON', info: getItemDurabilityInfo(bestSword) },
+      { slot: 'OFFHAND', info: getItemDurabilityInfo(bot.inventory.slots[45]) }
+    ].filter((e) => e.info)
+
+    const players = Object.entries(bot.players || {})
+      .filter(([name]) => name !== bot.username)
+      .map(([name, p]) => {
+        const ep = p?.entity?.position
+        return {
+          name,
+          ping: p?.ping ?? 0,
+          visible: Boolean(ep),
+          dist: ep ? Math.round(pos.distanceTo(ep) * 10) / 10 : null,
+          dx: ep ? Math.round(ep.x - pos.x) : null,
+          dz: ep ? Math.round(ep.z - pos.z) : null,
+          coords: ep ? `${Math.floor(ep.x)}, ${Math.floor(ep.y)}, ${Math.floor(ep.z)}` : 'Out of range'
+        }
+      })
+      .sort((a, b) => (a.dist ?? 9999) - (b.dist ?? 9999))
+
+    const entities = Object.values(bot.entities || {})
+      .filter((e) => e && e !== bot.entity && e.position && e.type !== 'player')
+      .map((e) => {
+        const name = (e.name || e.type || 'entity').toLowerCase()
+        const kind = HOSTILE_MOB_NAMES.has(name) ? 'hostile' : name === 'item' ? 'item' : 'passive'
+        return {
+          name,
+          kind,
+          dist: Math.round(pos.distanceTo(e.position) * 10) / 10,
+          dx: Math.round(e.position.x - pos.x),
+          dz: Math.round(e.position.z - pos.z),
+          coords: `${Math.floor(e.position.x)}, ${Math.floor(e.position.y)}, ${Math.floor(e.position.z)}`
+        }
+      })
+      .filter((e) => e.dist <= 32)
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 40)
+
+    const rb = getRadarBlocksCached()
+    const trailRel = botTrail.map((pt) => ({ dx: pt.x - Math.round(pos.x), dz: pt.z - Math.round(pos.z) }))
+
+    const tod = bot.time ? bot.time.timeOfDay : 0
+    const isNight = tod >= 12500 && tod <= 23500
+    const weather = bot.thunderState > 0 ? 'Thunder' : bot.isRaining ? 'Rain' : 'Clear'
+    const feetBlock = bot.blockAt(pos.floored())
+    const light = typeof feetBlock?.light === 'number' ? feetBlock.light : 15
+    const sessionDiamonds = counts.get('diamond') || 0
+    const hoursElapsed = Math.max(0.05, (Date.now() - sessionStartedAt) / 3600000)
+    const nowSample = Date.now()
+    if (nowSample - lastMetricSampleAt >= 4000) {
+      lastMetricSampleAt = nowSample
+      metricsHistory.push({
+        tps: Math.round(estimatedTps * 10) / 10,
+        hp: Math.round(bot.health || 0),
+        dia: sessionDiamonds
+      })
+      if (metricsHistory.length > 60) metricsHistory.shift()
+    }
+
     return {
       connected: true,
       health: Math.round(bot.health || 0),
       food: Math.round(bot.food || 0),
       mode: currentMode,
-      position: formatCoords(bot.entity.position),
+      position: formatCoords(pos),
       dimension: bot.game ? String(bot.game.dimension) : 'overworld',
       xpLevel: bot.experience?.level || 0,
       armor,
+      equipment,
       inventory,
+      players,
+      entities,
+      radar: {
+        ores: rb.ores,
+        chests: rb.chests,
+        lava: rb.lava,
+        tiles: rb.tiles || [],
+        gridR: rb.gridR || 24,
+        originX: Math.floor(pos.x),
+        originY: Math.floor(pos.y),
+        originZ: Math.floor(pos.z),
+        caveMode: Boolean(rb.caveMode),
+        trail: trailRel,
+        yaw: bot.entity.yaw || 0
+      },
+      world: {
+        timeOfDay: tod,
+        isNight,
+        weather,
+        light,
+        tps: Math.round(estimatedTps * 10) / 10,
+        sessionDiamonds,
+        diamondsPerHour: Math.round(sessionDiamonds / hoursElapsed),
+        history: metricsHistory
+      },
+      waypoints: waypoints.listWaypoints(),
+      chat: serverChatFeed,
       memorySummary: memory.buildMemorySummaryForAI()
     }
   },
@@ -2834,6 +3338,58 @@ startDashboardServer({
     if (bot && bot._client && bot._client.state === 'play') {
       handleChatMessage('PanelWeb', cmd).catch((err) => console.error('[PanelWeb] Error:', err.message))
     }
+  },
+  onSay: (msg) => {
+    if (bot && bot._client && bot._client.state === 'play' && msg) {
+      bot.chat(String(msg).slice(0, 220))
+    }
+  },
+  onControl: ({ action, state, dyaw, dpitch }) => {
+    if (!bot || !bot.entity || bot._client?.state !== 'play') return
+    if (['forward', 'back', 'left', 'right', 'jump', 'sneak', 'sprint'].includes(action)) {
+      if (state) stopCurrentTasks('idle')
+      try { bot.setControlState(action, Boolean(state)) } catch (_) {}
+      return
+    }
+    if (action === 'look') {
+      const ny = (bot.entity.yaw || 0) + (Number(dyaw) || 0)
+      const np = Math.max(-1.4, Math.min(1.4, (bot.entity.pitch || 0) + (Number(dpitch) || 0)))
+      bot.look(ny, np, true).catch(() => {})
+      return
+    }
+    if (action === 'attack') {
+      const target = bot.nearestEntity((e) => e && e !== bot.entity && e.position && bot.entity.position.distanceTo(e.position) <= 4.5)
+      if (target) {
+        try { bot.attack(target) } catch (_) {}
+      } else {
+        try { bot.swingArm() } catch (_) {}
+      }
+      return
+    }
+    if (action === 'eat') {
+      tryEatIfNeeded(true).catch(() => {})
+      return
+    }
+    if (action === 'stop') {
+      stopCurrentTasks('idle')
+      try { bot.clearControlStates() } catch (_) {}
+    }
+  },
+  onWaypoint: ({ op, name }) => {
+    const clean = String(name || '').trim().toLowerCase()
+    if (!clean) return
+    if (op === 'delete') {
+      waypoints.deleteWaypoint(clean)
+      console.log(`[Waypoints] Eliminado "${clean}" desde PanelWeb`)
+    } else if (op === 'save' && bot && bot.entity) {
+      const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+      waypoints.setWaypoint(clean, bot.entity.position, dim)
+      console.log(`[Waypoints] Guardado "${clean}" en ${formatCoords(bot.entity.position)}`)
+    }
+  },
+  onClearMemory: () => {
+    memory.clearDangerZones()
+    console.log('[Memoria] Zonas de peligro reiniciadas desde PanelWeb.')
   }
 })
 
