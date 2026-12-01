@@ -39,7 +39,8 @@ const BOT_CONFIG = {
   username: process.env.BOT_USERNAME || 'Gemini',
   auth: 'offline',
   version: process.env.BOT_VERSION || '1.21.11',
-  physicsEnabled: true
+  physicsEnabled: true,
+  checkTimeoutInterval: 60000
 }
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || ''
@@ -128,7 +129,7 @@ const SEARCH_PRESETS = {
   esmeralda: ['emerald_ore', 'deepslate_emerald_ore'],
   cuarzo: ['nether_quartz_ore'],
   obsidiana: ['obsidian'],
-  piedra: ['stone', 'cobblestone', 'deepslate'],
+  piedra: ['stone', 'deepslate'],
   madera: ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log', 'pale_oak_log'],
   netherite: ['ancient_debris'],
   escombros: ['ancient_debris'],
@@ -226,9 +227,8 @@ function isWalkableDoorBlock(block) {
 function createMovements(canDig = false) {
   const movements = new Movements(bot)
   movements.canDig = canDig
-  const inTheEnd = bot && bot.game && String(bot.game.dimension).includes('end')
   movements.allow1by1towers = false
-  movements.allowParkour = !inTheEnd
+  movements.allowParkour = false
   movements.allowSprinting = true
   movements.maxDropDown = 3
   movements.canOpenDoors = false
@@ -490,8 +490,139 @@ async function defendImmediateSelfThreat() {
   } catch (_) {}
 }
 
+let lastBootstrapAt = 0
+async function autoBootstrapFreshBot() {
+  if (!bot || !bot.entity || !bot.registry?.itemsByName) return
+
+  // Cooldown de 5 minutos para no repetir Bootstrap ni trabar la construcción
+  if (Date.now() - lastBootstrapAt < 300000) return
+
+  // 0. Si el bot apareció lejos de "casa" (ej. Atlas/Nova entrando por primera vez en el spawn del mundo),
+  // primero camina hasta la base "casa" donde están los cofres y la obra
+  const homeWp = waypoints.getWaypoint('casa')
+  const dimNow = bot.game ? String(bot.game.dimension) : 'overworld'
+  if (homeWp && (!homeWp.dimension || homeWp.dimension === dimNow)) {
+    const distHome = bot.entity.position.distanceTo(new Vec3(homeWp.x, homeWp.y, homeWp.z))
+    if (distHome > 28) {
+      console.log(`[Bootstrap] ${bot.username} apareció a ${Math.round(distHome)}m de casa (${homeWp.x}, ${homeWp.y}, ${homeWp.z}), viajando hacia la base primero...`)
+      await goToCoords(homeWp.x, homeWp.y, homeWp.z, 'casa')
+      if (!isConnectedNow()) return
+    }
+  }
+
+  const inv = () => bot.inventory.items()
+  const hasIronOrBetterPick = inv().some((i) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name))
+  const foodCount = inv()
+    .filter((i) => Boolean(bot.registry?.foodsByName?.[i.name]) && !['rotten_flesh', 'spider_eye', 'pufferfish', 'poisonous_potato'].includes(i.name))
+    .reduce((a, b) => a + b.count, 0)
+
+  // Solo pico de hierro (o mejor) + comida son obligatorios; si ya los tiene, construye de inmediato sin perder tiempo
+  if (hasIronOrBetterPick && foodCount >= 4) {
+    lastBootstrapAt = Date.now()
+    return
+  }
+
+  lastBootstrapAt = Date.now()
+  console.log(`[Bootstrap] ${bot.username} buscando lo obligatorio (pico hierro+=${hasIronOrBetterPick}, comida=${foodCount})...`)
+  bot.chat('Preparando pico de hierro y comida...')
+
+  // 1. Saca de cofres cercanos: iron_block, iron_ingot, madera/tablones, palos y comida
+  const chestIds = ['chest', 'trapped_chest', 'barrel']
+    .map((n) => bot.registry.blocksByName?.[n]?.id)
+    .filter((id) => id !== undefined)
+  const rawChestPositions = bot.findBlocks({ matching: chestIds, maxDistance: 24, count: 80 })
+  // Deduplica cofres dobles para no abrir el mismo cofre dos veces y cubrir los 50+ cofres de la base rápido
+  const chestPositions = []
+  const seenDouble = new Set()
+  for (const p of rawChestPositions) {
+    const key = `${p.x},${p.y},${p.z}`
+    if (seenDouble.has(key)) continue
+    chestPositions.push(p)
+    seenDouble.add(key)
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nb = bot.blockAt(p.offset(dx, 0, dz))
+      if (nb && (nb.name === 'chest' || nb.name === 'trapped_chest')) {
+        seenDouble.add(`${p.x + dx},${p.y},${p.z + dz}`)
+      }
+    }
+  }
+  const wantNames = new Set([
+    'iron_block', 'iron_ingot', 'diamond', 'oak_log', 'spruce_log', 'birch_log',
+    'oak_planks', 'spruce_planks', 'birch_planks', 'stick', 'coal', 'torch',
+    'cooked_beef', 'cooked_porkchop', 'cooked_chicken', 'cooked_mutton', 'bread', 'golden_carrot', 'apple', 'baked_potato',
+    'iron_pickaxe', 'diamond_pickaxe', 'iron_sword', 'diamond_sword', 'iron_axe', 'iron_shovel', 'shield', 'water_bucket',
+    'iron_helmet', 'iron_chestplate', 'iron_leggings', 'iron_boots'
+  ])
+
+  const scanStart = Date.now()
+  for (const pos of chestPositions) {
+    if (!isConnectedNow()) return
+    // Presupuesto máximo de 18 segundos revisando cofres para no quedarse atascado ni disparar el Watchdog
+    if (Date.now() - scanStart > 18000) break
+    if (isBadChest(pos)) continue
+    const blk = bot.blockAt(pos)
+    if (!blk) continue
+    try {
+      if (bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 3.2) {
+        bot.pathfinder.setMovements(safeMovements)
+        await bot.pathfinder.goto(new GoalNear(pos.x, pos.y, pos.z, 2))
+      }
+      const chest = await openContainerSafe(blk, 4500)
+      try {
+        for (const item of chest.containerItems()) {
+          if (bot.inventory.emptySlotCount() <= 4) break
+          if (!wantNames.has(item.name)) continue
+          const take = item.name === 'iron_block' ? Math.min(item.count, 5)
+            : item.name === 'iron_ingot' ? Math.min(item.count, 40)
+              : item.name.endsWith('_log') ? Math.min(item.count, 16)
+                : item.name.endsWith('_planks') ? Math.min(item.count, 32)
+                  : bot.registry.foodsByName?.[item.name] ? Math.min(item.count, 24)
+                    : Math.min(item.count, 1)
+          if (take > 0) {
+            try { await chest.withdraw(item.type, null, take); await sleep(80) } catch (_) {}
+          }
+        }
+      } finally {
+        try { chest.close() } catch (_) {}
+      }
+    } catch (_) {}
+    const ironTotal = inv().filter((i) => i.name === 'iron_ingot').reduce((a, b) => a + b.count, 0) +
+      inv().filter((i) => i.name === 'iron_block').reduce((a, b) => a + b.count * 9, 0)
+    if (ironTotal >= 36 && inv().some((i) => i.name.endsWith('_log') || i.name.endsWith('_planks'))) break
+  }
+
+  // 2. Convierte bloques de hierro (iron_block) en lingotes de hierro (9 c/u)
+  const ironBlocks = inv().filter((i) => i.name === 'iron_block')
+  if (ironBlocks.length && bot.registry.itemsByName?.iron_ingot) {
+    const ingotId = bot.registry.itemsByName.iron_ingot.id
+    const recs = bot.recipesFor(ingotId, null, 1, null)
+    const blockRec = recs.find((r) => r.delta?.some((d) => d.count === 9) || r.inShape?.flat?.().some((c) => c && c.id === bot.registry.itemsByName.iron_block.id)) || recs[0]
+    if (blockRec) {
+      const qty = Math.min(4, ironBlocks.reduce((s, i) => s + i.count, 0))
+      try {
+        await bot.craft(blockRec, qty, null)
+        await sleep(120)
+        console.log(`[Bootstrap] Convertidos ${qty} bloque(s) de hierro en ${qty * 9} lingotes.`)
+      } catch (_) {}
+    }
+  }
+
+  // 3. Si le falta pico de hierro, intenta craftearlo rápido; luego equipa lo que tenga y se pone a chambear
+  if (!inv().some((i) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name))) {
+    await survival.craftItem('iron_pickaxe', 1, null).catch(() => {})
+  }
+  await equipBestArmorAndOffhand()
+  await equipBestWeapon()
+  console.log(`[Bootstrap] ¡${bot.username} listo con lo que tiene, pasando a trabajar!`)
+}
+
 async function resumeActiveTaskAfterSpawn(justDied) {
   if (!bot || !bot.entity || !bot._client || bot._client.state !== 'play') return
+
+  // 0. Si es un bot recién aparecido sin herramientas/armadura, se equipa solo con hierro/madera de cofres o entorno
+  if (!justDied) {
+    await autoBootstrapFreshBot().catch(() => {})
+  }
 
   // 1. Si acaba de morir, primero intenta recuperar su loot si está cerca (<= 80 bloques)
   if (justDied) {
@@ -961,6 +1092,8 @@ let lastAutoSleepAt = 0
 async function tryAutoSleepAtNight() {
   if (!bot || !bot.entity || !bot.time || currentMode !== 'guard' || isBusyAction || bot.isSleeping) return
   if (currentEnemyId !== null || duelPlayerName || pvpAllOthersOwner) return
+  // Jamás se acuesta a dormir si hay una construcción activa, tarea pendiente o minería por retomar
+  if (activeUserTask || pendingResumeMine || (builder && builder.loadActiveBuild())) return
   if (bot.game && !String(bot.game.dimension).includes('overworld')) return
 
   const tod = bot.time.timeOfDay
@@ -968,11 +1101,33 @@ async function tryAutoSleepAtNight() {
   const now = Date.now()
   if (now - lastAutoSleepAt < 45000) return
 
-  const bedBlock = bot.findBlock({
-    maxDistance: 10,
-    matching: (b) => Boolean(b && b.name && b.name.endsWith('_bed'))
+  let bedBlock = bot.findBlock({
+    maxDistance: 14,
+    matching: (b) => {
+      if (!b || !b.name || !b.name.endsWith('_bed')) return false
+      try {
+        const props = typeof b.getProperties === 'function' ? b.getProperties() : null
+        if (props && props.occupied === true) return false
+      } catch (_) {}
+      return true
+    }
   })
-  if (!bedBlock) return
+
+  // Si no hay cama libre cerca, solo craftea cama si ya tiene lana/cama (si no, ignora en silencio sin estorbar)
+  if (!bedBlock) {
+    lastAutoSleepAt = now
+    const hasBedItem = bot.inventory.items().some((i) => i.name.endsWith('_bed'))
+    if (!hasBedItem) {
+      const wool = bot.inventory.items().find((i) => i.name.endsWith('_wool') && i.count >= 3)
+      if (!wool) return
+      const bedTarget = wool.name.replace('_wool', '_bed')
+      await survival.craftItem(bedTarget, 1, null).catch(() => {})
+    }
+    if (bot.inventory.items().some((i) => i.name.endsWith('_bed'))) {
+      bedBlock = await placeBedNearPlayer(null)
+    }
+    if (!bedBlock) return
+  }
 
   lastAutoSleepAt = now
   console.log(`[Sueño] Se hizo de noche (t=${tod}), yendo a dormir en ${formatCoords(bedBlock.position)}...`)
@@ -1437,16 +1592,56 @@ async function startAutonomousPlayMode() {
 }
 
 let stuckEscalation = 0
+function isProtectedUnstuckBlock(name) {
+  return !name || name === 'bedrock' || name === 'obsidian' || name === 'crying_obsidian' ||
+    name === 'spawner' || name === 'end_portal_frame' || name === 'nether_portal' ||
+    name.includes('chest') || name.includes('shulker') || name.includes('barrel') ||
+    name.includes('bed') || name.includes('furnace') || name.includes('crafting_table') ||
+    name.includes('enchanting_table') || name.includes('anvil') || name.includes('beacon')
+}
+
 async function checkAntiStuckWhileMoving() {
-  if (
-    !bot || !bot.entity || !bot.pathfinder || isBusyAction || bot.currentWindow ||
-    bot.targetDigBlock || bot.pathfinder.isMining() || bot.pathfinder.isBuilding()
-  ) {
+  if (!bot || !bot.entity || !bot.pathfinder || isBusyAction || bot.currentWindow || bot.targetDigBlock) {
     lastMoveCheckPos = null
     stuckEscalation = 0
     return
   }
-  if (!bot.pathfinder.isMoving()) {
+
+  // 0. Instinto de minero SIEMPRE activo: si un bloque cayó/quedó dentro de la cabeza o pies, lo rompe al instante
+  const curFeet = bot.entity.position.floored()
+  const insideHead = bot.blockAt(curFeet.offset(0, 1, 0))
+  const insideFeet = bot.blockAt(curFeet)
+  const suffocatingBlk =
+    (insideHead && insideHead.boundingBox === 'block' && insideHead.diggable && !isProtectedUnstuckBlock(insideHead.name)) ? insideHead :
+      (insideFeet && insideFeet.boundingBox === 'block' && insideFeet.diggable && !isProtectedUnstuckBlock(insideFeet.name)) ? insideFeet : null
+  if (suffocatingBlk && bot.canDigBlock(suffocatingBlk)) {
+    console.log(`[Destrabe] Bloque dentro del cuerpo (${suffocatingBlk.name}), rompiendo al instante...`)
+    try {
+      await equipBestToolForBlock(suffocatingBlk)
+      await bot.lookAt(suffocatingBlk.position.offset(0.5, 0.5, 0.5), true)
+      await Promise.race([
+        bot.dig(suffocatingBlk, true),
+        new Promise((_, reject) => setTimeout(() => { try { bot.stopDigging() } catch (_) {} reject(new Error('t')) }, 4000))
+      ])
+    } catch (_) {}
+    lastMoveProgressAt = Date.now()
+    stuckEscalation = 0
+    return
+  }
+
+  if (bot.pathfinder.isMining() || bot.pathfinder.isBuilding()) {
+    lastMoveCheckPos = null
+    stuckEscalation = 0
+    return
+  }
+
+  // Detecta atoro tanto en pathfinder como en movimiento manual (forward) o chocando horizontalmente en tareas activas
+  const isTryingToMove = Boolean(
+    bot.pathfinder.isMoving() ||
+    bot.controlState?.forward ||
+    (bot.entity.isCollidedHorizontally && currentMode !== 'idle' && currentMode !== 'fish')
+  )
+  if (!isTryingToMove) {
     lastMoveCheckPos = null
     stuckEscalation = 0
     return
@@ -1469,11 +1664,9 @@ async function checkAntiStuckWhileMoving() {
     return
   }
 
-  // Instintos universales de destrabe (como en la mina):
-  // En construcción ('bridge'): reacciona rápido (700ms) solo saltando/avanzando para salir de huecos de 1 bloque
-  // sin romper JAMÁS los bloques de la propia casa que acaba de poner
-  const stuckThresholdMs = currentMode === 'bridge' ? 700 : 1300
-  const unstuckCooldownMs = currentMode === 'bridge' ? 900 : 1500
+  // Instinto universal de minero todo el tiempo: 1 salto rápido (~800ms) y al siguiente atoro rompe el obstáculo 1x2 o hace pilar
+  const stuckThresholdMs = currentMode === 'bridge' ? 750 : 1000
+  const unstuckCooldownMs = currentMode === 'bridge' ? 950 : 1200
   if (now - lastMoveProgressAt >= stuckThresholdMs && now - lastUnstuckAt >= unstuckCooldownMs) {
     lastUnstuckAt = now
     stuckEscalation++
@@ -1483,24 +1676,7 @@ async function checkAntiStuckWhileMoving() {
       return
     }
 
-    if (currentMode === 'bridge') {
-      const sideDir = stuckEscalation % 2 === 0 ? 'left' : 'right'
-      bot.setControlState('forward', true)
-      if (stuckEscalation >= 2) bot.setControlState(sideDir, true)
-      if (bot.entity.onGround) bot.setControlState('jump', true)
-      setTimeout(() => {
-        try {
-          if (!bot) return
-          bot.setControlState('forward', false)
-          bot.setControlState(sideDir, false)
-          bot.setControlState('jump', false)
-        } catch (_) {}
-      }, 320)
-      if (stuckEscalation >= 3) stuckEscalation = 0
-      lastMoveProgressAt = now
-      return
-    }
-
+    // Escalación 1: intento rápido de salto/paso
     if (stuckEscalation === 1) {
       bot.setControlState('forward', true)
       if (bot.entity.onGround) bot.setControlState('jump', true)
@@ -1510,77 +1686,83 @@ async function checkAntiStuckWhileMoving() {
           bot.setControlState('forward', false)
           bot.setControlState('jump', false)
         } catch (_) {}
-      }, 360)
-    } else if (stuckEscalation === 2) {
-      const strafeDir = Math.random() < 0.5 ? 'left' : 'right'
-      bot.setControlState(strafeDir, true)
-      bot.setControlState('forward', true)
-      if (bot.entity.onGround) bot.setControlState('jump', true)
-      setTimeout(() => {
-        try {
-          if (!bot) return
-          bot.setControlState(strafeDir, false)
-          bot.setControlState('forward', false)
-          bot.setControlState('jump', false)
-        } catch (_) {}
-      }, 420)
+      }, 340)
     } else {
-      // Nivel 3+: instinto de minero -> si está en hoyo hace pilar hacia arriba, o rompe bloque natural enfrente
+      // Escalación 2+ en TODOS los modos:
+      // Igual que al minar: rompe el paso 1x2 frente al bot (cabeza + pies), o techo bajo, o hace pilar si está en hoyo
       const feet = bot.entity.position.floored()
-      const around = [feet.offset(1, 0, 0), feet.offset(-1, 0, 0), feet.offset(0, 0, 1), feet.offset(0, 0, -1)]
-      const blockedSides = around.filter((p) => {
-        const b = bot.blockAt(p)
-        return b && b.boundingBox === 'block'
-      }).length
+      const yaw = bot.entity.yaw || 0
+      const dx = Math.round(-Math.sin(yaw))
+      const dz = Math.round(-Math.cos(yaw))
+      const frontPos = feet.offset(dx, 0, dz)
+      const frontHead = frontPos.offset(0, 1, 0)
+      const aboveHead = feet.offset(0, 2, 0)
 
-      const aboveHead = bot.blockAt(feet.offset(0, 2, 0))
-      const underFeet = bot.blockAt(feet.offset(0, -1, 0))
-      const fillItem = bot.inventory.items().find((i) =>
-        ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'oak_planks', 'spruce_planks'].includes(i.name)
-      )
+      const canBreakObstacle = (b) =>
+        b && b.boundingBox === 'block' && b.diggable && bot.canDigBlock(b) && !isProtectedUnstuckBlock(b.name)
 
-      const canPillarNow = currentMode !== 'bridge' && blockedSides >= 3 && fillItem && underFeet && underFeet.boundingBox === 'block' && (!aboveHead || aboveHead.boundingBox !== 'block')
-      if (canPillarNow && stuckEscalation === 3) {
-        console.log(`[Instinto] Atrapado en hoyo en ${formatCoords(feet)}, saltando y poniendo bloque debajo...`)
+      const candidates = [
+        bot.blockAt(frontHead),
+        bot.blockAt(frontPos),
+        bot.blockAt(aboveHead),
+        bot.blockAt(feet.offset(1, 1, 0)),
+        bot.blockAt(feet.offset(-1, 1, 0)),
+        bot.blockAt(feet.offset(0, 1, 1)),
+        bot.blockAt(feet.offset(0, 1, -1)),
+        bot.blockAt(feet.offset(1, 0, 0)),
+        bot.blockAt(feet.offset(-1, 0, 0)),
+        bot.blockAt(feet.offset(0, 0, 1)),
+        bot.blockAt(feet.offset(0, 0, -1))
+      ]
+      const targetB = candidates.find((b) => canBreakObstacle(b)) || null
+
+      if (targetB) {
+        console.log(`[Destrabe] Rompiendo ${targetB.name} en ${formatCoords(targetB.position)} para seguir avanzando...`)
         try {
-          await bot.equip(fillItem, 'hand')
-          await bot.lookAt(feet.offset(0.5, -0.5, 0.5), true)
-          bot.setControlState('jump', true)
-          await sleep(220)
-          await bot.placeBlock(underFeet, new Vec3(0, 1, 0))
-          await sleep(140)
-          bot.setControlState('jump', false)
-          if (Math.floor(bot.entity.position.y) > feet.y) {
-            stuckEscalation = 0
+          await equipBestToolForBlock(targetB)
+          await bot.lookAt(targetB.position.offset(0.5, 0.5, 0.5), true)
+          await Promise.race([
+            bot.dig(targetB, true),
+            new Promise((_, reject) => setTimeout(() => { try { bot.stopDigging() } catch (_) {} reject(new Error('t')) }, 4500))
+          ])
+          // Si rompió el bloque de la cabeza y el de los pies también bloquea, rompe ambos para pasar limpio
+          if (targetB.position.equals(frontHead)) {
+            const lowerB = bot.blockAt(frontPos)
+            if (canBreakObstacle(lowerB)) {
+              await equipBestToolForBlock(lowerB)
+              await bot.lookAt(lowerB.position.offset(0.5, 0.5, 0.5), true)
+              await Promise.race([
+                bot.dig(lowerB, true),
+                new Promise((_, reject) => setTimeout(() => { try { bot.stopDigging() } catch (_) {} reject(new Error('t')) }, 4500))
+              ])
+            }
           }
-        } catch (_) {
-          try { bot.setControlState('jump', false) } catch (_) {}
-        }
+          stuckEscalation = 0
+        } catch (_) {}
       } else {
-        // Rompe bloque natural frente al bot si le tapa el paso (tierra, hojas, piedra, grava, nieve)
-        const yaw = bot.entity.yaw || 0
-        const fx = -Math.sin(yaw)
-        const fz = -Math.cos(yaw)
-        const frontPos = feet.offset(Math.round(fx), 0, Math.round(fz))
-        const frontHead = frontPos.offset(0, 1, 0)
-        const breakable = (b) => b && b.boundingBox === 'block' && bot.canDigBlock(b) &&
-          (b.name.includes('dirt') || b.name.includes('grass') || b.name.includes('leaves') ||
-           b.name.includes('gravel') || b.name.includes('sand') || b.name.includes('snow') ||
-           b.name === 'stone' || b.name === 'cobblestone' || b.name === 'deepslate')
-        const targetB = breakable(bot.blockAt(frontHead)) ? bot.blockAt(frontHead)
-          : breakable(bot.blockAt(frontPos)) ? bot.blockAt(frontPos) : null
-        if (targetB) {
-          console.log(`[Instinto] Rompiendo obstáculo ${targetB.name} en ${formatCoords(targetB.position)} para destrabarme...`)
+        // Si no hay bloque rompible enfrente (ej: atrapado en hoyo), intenta pilar o retroceder y saltar
+        const around = [feet.offset(1, 0, 0), feet.offset(-1, 0, 0), feet.offset(0, 0, 1), feet.offset(0, 0, -1)]
+        const blockedSides = around.filter((p) => {
+          const b = bot.blockAt(p)
+          return b && b.boundingBox === 'block'
+        }).length
+        const underFeet = bot.blockAt(feet.offset(0, -1, 0))
+        const fillItem = bot.inventory.items().find((i) =>
+          ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'oak_planks', 'spruce_planks'].includes(i.name)
+        )
+        if (blockedSides >= 3 && fillItem && underFeet && underFeet.boundingBox === 'block' && (!bot.blockAt(aboveHead) || bot.blockAt(aboveHead).boundingBox !== 'block')) {
           try {
-            await bot.lookAt(targetB.position.offset(0.5, 0.5, 0.5), true)
-            await Promise.race([
-              bot.dig(targetB, true),
-              new Promise((_, reject) => setTimeout(() => { try { bot.stopDigging() } catch (_) {} reject(new Error('t')) }, 4000))
-            ])
-            stuckEscalation = 0
-          } catch (_) {}
+            await bot.equip(fillItem, 'hand')
+            await bot.lookAt(feet.offset(0.5, -0.5, 0.5), true)
+            bot.setControlState('jump', true)
+            await sleep(220)
+            await bot.placeBlock(underFeet, new Vec3(0, 1, 0))
+            await sleep(140)
+            bot.setControlState('jump', false)
+          } catch (_) {
+            try { bot.setControlState('jump', false) } catch (_) {}
+          }
         } else {
-          // Último recurso: salto fuerte hacia atrás/lado
           bot.setControlState('back', true)
           bot.setControlState('jump', true)
           setTimeout(() => {
@@ -1590,8 +1772,8 @@ async function checkAntiStuckWhileMoving() {
               bot.setControlState('jump', false)
             } catch (_) {}
           }, 400)
-          stuckEscalation = 0
         }
+        stuckEscalation = 0
       }
     }
     lastMoveProgressAt = now
@@ -1611,11 +1793,13 @@ function hasSolidGroundBelow(pos, maxDepth = 6) {
   return false
 }
 
-function stopCurrentTasks(newMode = 'idle', keepResume = false) {
+function stopCurrentTasks(newMode = 'idle', keepResume = false, clearQueueAndBuild = false) {
   taskCancelToken++
   if (!keepResume) {
     pendingResumeMine = null
     activeUserTask = null
+  }
+  if (clearQueueAndBuild) {
     commandQueue.length = 0
     if (typeof builder !== 'undefined' && builder && typeof builder.clearActiveBuild === 'function') {
       builder.clearActiveBuild()
@@ -2178,6 +2362,7 @@ async function guardTick() {
 }
 
 async function startMiningTask(label, blockNames, maxCount = 16) {
+  if (bot && bot.isSleeping) { try { await bot.wake(); await sleep(300) } catch (_) {} }
   pendingResumeMine = { label, blockNames, maxCount }
   try {
     await miner.startSmartMiningTask(label, blockNames, maxCount)
@@ -2921,7 +3106,10 @@ const helperCtx = {
 const survival = createSurvivalHelpers(helperCtx)
 const gathering = createGatheringHelpers(helperCtx)
 const chests = createChestHelpers(helperCtx)
-const builder = createBuilderHelpers(helperCtx)
+const builder = createBuilderHelpers({
+  ...helperCtx,
+  onEnsureBuildReadiness: () => autoBootstrapFreshBot()
+})
 const miner = createMinerHelpers({
   ...helperCtx,
   onReturnHomeDeposit: () => chests.depositInventorySmart(14, false)
@@ -3087,7 +3275,7 @@ async function executeAiAction(action, username) {
     case 'mine': {
       const mat = String(args.material || 'piedra').toLowerCase()
       const blocks = SEARCH_PRESETS[mat]
-      const defaultAmt = mat === 'piedra' ? 128 : mat === 'madera' ? 48 : 32
+      const defaultAmt = mat === 'piedra' ? 640 : mat === 'madera' ? 160 : 32
       if (blocks) await startMiningTask(mat, blocks, Math.max(1, Math.min(Number(args.count) || defaultAmt, 10000)))
       break
     }
@@ -3269,22 +3457,42 @@ async function handleChatMessage(username, rawMessage, fromQueue = false) {
   console.log(`[Chat] <${username}> ${rawMessage}`)
 
   const fromPanel = username === 'PanelWeb'
-  if (!fromPanel && ALLOWED_PLAYERS.size > 0 && !ALLOWED_PLAYERS.has(String(username || '').toLowerCase())) {
+  const senderLow = String(username || '').toLowerCase()
+  // JAMÁS responder a otros bots del mismo escuadrón (evita bucles infinitos de chat / disconnect.spam)
+  const TEAM_BOT_NAMES = new Set(['gemini', 'atlas', 'nova', 'geminiminer', 'geminibuilder', 'geminiguard'])
+  if (!fromPanel && TEAM_BOT_NAMES.has(senderLow)) {
+    return
+  }
+  if (!fromPanel && ALLOWED_PLAYERS.size > 0 && !ALLOWED_PLAYERS.has(senderLow)) {
     return
   }
   const trimmedRaw = String(rawMessage || '').trim()
   const startsWithBang = trimmedRaw.startsWith('!')
-  const mentionsBot = /\b(gemini|gemi|bot)\b/.test(rawNorm)
+  const myNameLow = String(bot?.username || 'gemini').toLowerCase()
+  const mentionsMe = new RegExp(`\\b${myNameLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(rawNorm)
+  const mentionsTeam = /\b(equipo|todos|bots|gemi|bot)\b/.test(rawNorm)
+  const mentionsOtherBot = /\b(gemini|atlas|nova)\b/.test(rawNorm) && !mentionsMe && !mentionsTeam
+  const mentionsBot = mentionsMe || mentionsTeam
+
+  // Si le hablan específicamente a otro bot del equipo, este bot lo ignora
+  if (!fromQueue && !fromPanel && mentionsOtherBot) {
+    return
+  }
 
   // Si está en modo "solo cuando me llamen", ignora pláticas entre jugadores sin interrumpir su trabajo
   if (!fromQueue && onlyRespondWhenAddressed && !fromPanel && !startsWithBang && !mentionsBot) {
     return
   }
 
-  // Quita el prefijo ("!", "gemini", "bot") para que los comandos funcionen igual
+  // Si el bot estaba dormido al recibir una orden, se despierta de inmediato
+  if (bot && bot.isSleeping) {
+    try { await bot.wake(); await sleep(200) } catch (_) {}
+  }
+
+  // Quita el prefijo ("!", nombre del bot o "equipo") para que los comandos funcionen igual
   const cleanRawMessage = trimmedRaw
     .replace(/^!\s*/, '')
-    .replace(/^@?(?:gemini|gemi|bot)\b[\s,:\-]*/i, '')
+    .replace(/^@?(?:gemini|gemi|atlas|nova|equipo|todos|bots|bot)\b[\s,:\-]*/i, '')
     .trim()
 
   // Soporte para Cola de Misiones encadenadas ("mina 32 hierro, luego cocina, luego guarda todo" o separadas por ";")
@@ -3324,18 +3532,29 @@ async function handleChatMessage(username, rawMessage, fromQueue = false) {
     return
   }
 
-  if (/\b(para|perate|esperate|detente|quieto|espera|esperame|aguanta|calmate|tranquilo|no te muevas|quedate|alto|stop|tregua)\b/.test(text)) {
-    stopCurrentTasks('idle')
-    bot.chat(`Ya me calmo pue ${username}, aquí me quedo quieto vos en ${formatCoords(bot.entity.position)}.`)
+  if (/(cancela|borra|elimina|olvida)\s+(?:la\s+|esta\s+)?(obra|casa|construccion|construcción|edificio|plano)/.test(text)) {
+    stopCurrentTasks('idle', false, true)
+    bot.chat('Obra guardada cancelada.')
+    return
+  }
+
+  // "para" / "alto" / "espera" solo como orden directa (NO cuando aparece la preposición "para ver...", "para hacer...", etc.)
+  const isDirectStop =
+    /^(?:para|para ya|parale|párale|perate|esperate|detente|quieto|espera|esperame|aguanta|calmate|tranquilo|no te muevas|quedate|quedate aqui|quedate quieto|alto|stop|tregua)[!.?\s]*$/.test(text) ||
+    /\b(detente|no te muevas|quedate quieto|quedate aqui|para ya|parale|párale|deja de hacer|cancela todo|stop|tregua)\b/.test(text)
+  if (isDirectStop) {
+    commandQueue.length = 0
+    stopCurrentTasks('idle', false, false)
+    bot.chat(`Detenido en ${formatCoords(bot.entity.position)}.`)
     return
   }
 
   if (/^(hola|buenas|ey|hey|que onda|que tal|saludos|wenas)(\b|!|\s|$)/.test(text)) {
-    bot.chat(`¡Qué pasó vos ${username}! Puro Chiapas presente pue, listo pa pelear, minar o buscar Elitras.`)
+    bot.chat(`Hola ${username}, listo para órdenes.`)
     return
   }
   if (/\b(gracias|grax|thx|te rifaste|buen bot|crack|god)\b/.test(text)) {
-    bot.chat(`¡De nada vos ${username}, qué galán! Pa eso estamos pue.`)
+    bot.chat(`De nada, ${username}.`)
     return
   }
 
@@ -3519,7 +3738,8 @@ async function handleChatMessage(username, rawMessage, fromQueue = false) {
     for (const [kw, presetKey] of mineKeys) {
       if (text.includes(kw)) {
         const countMatch = text.match(/\b(\d{1,5})\b/)
-        const targetCount = countMatch ? Math.max(1, Math.min(Number(countMatch[1]), 10000)) : 16
+        const fallbackAmt = presetKey === 'piedra' ? 640 : presetKey === 'madera' ? 160 : 32
+        const targetCount = countMatch ? Math.max(1, Math.min(Number(countMatch[1]), 10000)) : fallbackAmt
         startMiningTask(presetKey, SEARCH_PRESETS[presetKey], targetCount)
         return
       }
@@ -3651,9 +3871,21 @@ async function handleChatMessage(username, rawMessage, fromQueue = false) {
     }
     return
   }
-  if (/(sigue|continua|continúa|reanuda|retoma).*(construy|casa|obra|edificio|castillo|mansion|piramide|coliseo|templo|torre)/.test(text)) {
+  if (/(sigue|sigan|continua|continúa|continuen|continúen|reanuda|reanuden|retoma|retomen).*(construy|casa|obra|edificio|castillo|mansion|piramide|coliseo|templo|torre)/.test(text)) {
     const ok = await builder.resumeSavedBuild()
-    if (!ok) bot.chat('No tengo ninguna obra pendiente guardada en disco vos.')
+    if (!ok) {
+      const fallbackMatch = text.match(/\b(casa|torre|muro|pared|piso|plataforma|techo|castillo|mansion|piramide|coliseo|arena|templo|catedral|rascacielos|faro|fortaleza|muralla)(?:\s+de\s+([a-z0-9_ ]+))?/)
+      if (fallbackMatch) {
+        const structType = fallbackMatch[1]
+        const material = fallbackMatch[2] ? fallbackMatch[2].trim() : 'piedra'
+        const bParams = { type: structType, material, username }
+        activeUserTask = { kind: 'build', params: bParams, label: `construir ${structType} de ${material}` }
+        await builder.buildStructure(bParams)
+        if (activeUserTask && activeUserTask.kind === 'build') activeUserTask = null
+      } else {
+        bot.chat('No tengo ninguna obra pendiente guardada en disco vos.')
+      }
+    }
     return
   }
   if (/(portal.*nether|portal del nether|construye.*portal|haz.*portal|crea.*portal)/.test(text)) {
@@ -3889,14 +4121,26 @@ async function checkActivityWatchdog() {
     busyActionSince = 0
   }
 
-  // 2. Detector de socket silencioso/muerto con ViaProxy (>30s sin recibir ningún paquete)
-  if (Date.now() - lastServerPacketAt > 30000) {
+  // 2. Detector de socket silencioso/muerto con ViaProxy (>75s sin recibir ningún paquete)
+  if (Date.now() - lastServerPacketAt > 75000) {
     lastServerPacketAt = Date.now()
-    console.log('[Watchdog] Más de 30s sin paquetes del servidor/ViaProxy. Reconectando automáticamente...')
+    console.log('[Watchdog] Más de 75s sin paquetes del servidor/ViaProxy. Reconectando automáticamente...')
     stopTimers()
     try { bot.end('socket_silence') } catch (_) {}
-    scheduleReconnect('socket_silence', 3500)
+    scheduleReconnect('socket_silence', 4000)
     return
+  }
+
+  // 3. Anti-AFK sutil cada 45s cuando está quieto en guardia (evita desconexiones por inactividad del túnel/servidor)
+  if (currentMode === 'guard' && currentEnemyId === null && !isBusyAction && !bot.pathfinder.isMoving()) {
+    if (!checkActivityWatchdog._lastAfkAt) checkActivityWatchdog._lastAfkAt = Date.now()
+    if (Date.now() - checkActivityWatchdog._lastAfkAt > 45000) {
+      checkActivityWatchdog._lastAfkAt = Date.now()
+      try {
+        const ny = (bot.entity.yaw || 0) + (Math.random() < 0.5 ? 0.12 : -0.12)
+        bot.look(ny, bot.entity.pitch || 0, false).catch(() => {})
+      } catch (_) {}
+    }
   }
 
   const activeModes = new Set(['mine', 'build', 'bridge', 'farm', 'worker', 'gather', 'travel'])
@@ -3928,6 +4172,9 @@ async function checkActivityWatchdog() {
       const resume = { ...pendingResumeMine }
       console.log(`[Watchdog] Reiniciando expedición de minería (${resume.label})...`)
       startMiningTask(resume.label, resume.blockNames, resume.maxCount).catch(() => {})
+    } else if (currentMode === 'bridge' && builder.loadActiveBuild()) {
+      console.log('[Watchdog] Reiniciando construcción trabada desde active_build.json...')
+      builder.resumeSavedBuild().catch(() => {})
     }
   }
 }
@@ -3946,9 +4193,37 @@ function startBot() {
   bot.once('login', () => {
     if (typeof bot.chat === 'function' && !bot._chatLoggedWrapped) {
       const originalChat = bot.chat.bind(bot)
+      let lastChatSentAt = 0
+      let lastChatText = ''
+      function sanitizeChatMsg(raw) {
+        let s = String(raw || '').replace(/\s+/g, ' ').trim()
+        if (!s) return ''
+        // Quita modismos regionales y relleno para mantener mensajes cortos, neutros y claros
+        s = s
+          .replace(/¡(?:Qué pasó|Va|Listo|Chulo|Órale|Enterado|Anotado|Hallazgo|Aguas|Nivel superado)\s+(?:vos|pue)!?\s*/gi, '')
+          .replace(/¡A (?:construir|picar|darle|mimir)\s+pue!?\s*/gi, '')
+          .replace(/\s+de\s+Chiapas(?:\s+pue)?/gi, '')
+          .replace(/,?\s*qué\s+galán!?/gi, '')
+          .replace(/\bpa\s+eso\s+estamos\b/gi, 'para eso estamos')
+          .replace(/\bpa\s+/gi, 'para ')
+          .replace(/,?\s*\b(?:vos|pue)\b(?=[.!?,;:\s]|$)/gi, '')
+          .replace(/\s+([.!?,;:])/g, '$1')
+          .replace(/\s{2,}/g, ' ')
+          .trim()
+        if (s.length > 115) s = s.slice(0, 112).trimEnd() + '...'
+        return s
+      }
       bot.chat = (msg) => {
-        console.log(`[Bot] ${msg}`)
-        return originalChat(msg)
+        const clean = sanitizeChatMsg(msg)
+        if (!clean) return
+        console.log(`[Bot] ${clean}`)
+        const now = Date.now()
+        // Anti-spam: sin repetir el mismo mensaje en 15s y mínimo 2.5s entre mensajes
+        if (clean === lastChatText && now - lastChatSentAt < 15000) return
+        if (now - lastChatSentAt < 2500) return
+        lastChatSentAt = now
+        lastChatText = clean
+        return originalChat(clean)
       }
       bot._chatLoggedWrapped = true
     }
@@ -3957,7 +4232,9 @@ function startBot() {
     lastServerPacketAt = Date.now()
     if (bot._client && !bot._packetWatchAttached) {
       bot._packetWatchAttached = true
-      bot._client.on('packet', () => { lastServerPacketAt = Date.now() })
+      const touchPacket = () => { lastServerPacketAt = Date.now() }
+      bot._client.on('packet', touchPacket)
+      bot._client.on('raw', touchPacket)
     }
     if (bot.pathfinder && typeof bot.pathfinder.goto === 'function' && !bot.pathfinder._gotoTimeoutWrapped) {
       const origGoto = bot.pathfinder.goto.bind(bot.pathfinder)
@@ -3998,7 +4275,7 @@ function startBot() {
             t = setTimeout(() => {
               try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch (_) {}
               reject(new Error('global_craft_timeout'))
-            }, 7500)
+            }, 12000)
           })
         ]).finally(() => { if (t) clearTimeout(t) })
       }
@@ -4096,7 +4373,6 @@ function startBot() {
   })
 
   let mlgBusy = false
-  let lastAutoJumpAt = 0
   bot.on('physicsTick', () => {
     tpsTicksCount++
     const now = Date.now()
@@ -4105,33 +4381,6 @@ function startBot() {
       estimatedTps = Math.min(20, tpsTicksCount / elapsedSec)
       tpsTicksCount = 0
       lastTpsSampleAt = now
-    }
-
-    // Auto-Jump tipo Minecraft: si choca horizontalmente contra un bloque de 1 de altura al caminar, salta al instante
-    if (
-      bot && bot.entity && bot.entity.onGround && bot.entity.isCollidedHorizontally &&
-      bot.pathfinder && bot.pathfinder.isMoving() && !bot.targetDigBlock &&
-      now - lastAutoJumpAt > 350
-    ) {
-      const feet = bot.entity.position.floored()
-      const yaw = bot.entity.yaw || 0
-      const front = feet.offset(Math.round(-Math.sin(yaw)), 0, Math.round(-Math.cos(yaw)))
-      const bFront = bot.blockAt(front)
-      const bAbove1 = bot.blockAt(front.offset(0, 1, 0))
-      const bAbove2 = bot.blockAt(front.offset(0, 2, 0))
-      const bHead2 = bot.blockAt(feet.offset(0, 2, 0))
-      if (
-        bFront && bFront.boundingBox === 'block' &&
-        (!bAbove1 || bAbove1.boundingBox !== 'block') &&
-        (!bAbove2 || bAbove2.boundingBox !== 'block') &&
-        (!bHead2 || bHead2.boundingBox !== 'block')
-      ) {
-        lastAutoJumpAt = now
-        try {
-          bot.setControlState('jump', true)
-          setTimeout(() => { try { if (bot) bot.setControlState('jump', false) } catch (_) {} }, 180)
-        } catch (_) {}
-      }
     }
 
     // MLG Water Bucket automático al caer desde altura (0 daño por caída)
@@ -4200,7 +4449,7 @@ function startBot() {
     }
     wasDeadBeforeSpawn = false
     console.log(`[spawn] ${bot.username} conectado en ${formatCoords(bot.entity.position)} (dim: ${dim}, gamemode: ${gm})`)
-    bot.chat('¡Qué pasó vos! Ya llegó Gemini de Chiapas pue, listo pa darle con todo. Háblenme normal en el chat.')
+    bot.chat(`Conectado en ${formatCoords(bot.entity.position)}.`)
 
     equipBestArmorAndOffhand()
     equipBestWeapon()
@@ -4242,10 +4491,11 @@ function startBot() {
       }
     }, MAIN_LOOP_MS)
 
-    if (pendingResumeMine || activeUserTask || justDied || builder.loadActiveBuild()) {
+    if (pendingResumeMine || activeUserTask || justDied || builder.loadActiveBuild() || !bot.inventory.items().some((i) => i.name.endsWith('_pickaxe'))) {
+      const slotDelay = (Number(process.env.BOT_SLOT) || 0) * 1500
       setTimeout(() => {
         resumeActiveTaskAfterSpawn(justDied).catch(() => {})
-      }, 3500)
+      }, 2500 + slotDelay)
     } else if (BOT_ROLE) {
       setTimeout(() => {
         if (!bot || bot._client?.state !== 'play') return
@@ -4594,6 +4844,7 @@ startDashboardServer({
 
     return {
       connected: true,
+      username: bot.username,
       health: Math.round(bot.health || 0),
       food: Math.round(bot.food || 0),
       mode: currentMode,
