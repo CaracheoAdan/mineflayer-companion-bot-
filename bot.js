@@ -12,6 +12,7 @@ const { createChestHelpers } = require('./lib/chests')
 const { createBuilderHelpers } = require('./lib/builder')
 const { createMinerHelpers } = require('./lib/miner')
 const { createAiBrain } = require('./lib/ai-brain')
+const { createLearner } = require('./lib/learner')
 
 const { GoalFollow, GoalNear, GoalBlock } = goals
 
@@ -176,12 +177,19 @@ let currentEnemyId = null
 let lastAttackAt = 0
 let isBusyAction = false // comer, disparar arco, minar un bloque, pescar, etc.
 let taskCancelToken = 0
+let pendingResumeMine = null
+let activeUserTask = null
 
 // Estado de barrido en espiral del End
 let sweepTimer = null
 let sweepVisited = new Set()
 
 const aiBrain = createAiBrain({ apiKey: GEMINI_API_KEY, models: GEMINI_MODELS })
+const learner = createLearner({
+  memory,
+  getBot: () => bot,
+  askGeminiReflection: (prompt) => aiBrain.reflectLesson(prompt)
+})
 
 function normalizeText(str) {
   return str
@@ -214,9 +222,13 @@ function createMovements(canDig = false) {
   movements.canDig = canDig
   movements.allow1by1towers = false
   movements.allowParkour = false
-  movements.allowSprinting = false
+  movements.allowSprinting = true
   movements.maxDropDown = 3
   movements.canOpenDoors = false
+  // Evita que pathfinder ponga bloques de tierra/piedra aleatorios enfrente del bot al caminar
+  if (!canDig) {
+    movements.scafoldingBlocks = []
+  }
 
   const origGetBlock = movements.getBlock.bind(movements)
   movements.getBlock = (pos, dx, dy, dz) => {
@@ -360,7 +372,112 @@ async function tryEmergencyTotemAndPotion() {
   }
 }
 
+let lastSelfDefendAt = 0
+async function defendImmediateSelfThreat() {
+  if (!bot || !bot.entity || isBusyAction || bot.currentWindow) return
+  // guard ya usa guardTick y mine ya usa defendWhileMining; esto protege construcción, granja, viajes, etc.
+  if (currentMode === 'guard' || currentMode === 'mine') return
+  const now = Date.now()
+  if (now - lastSelfDefendAt < 500) return
+
+  const botPos = bot.entity.position
+  let threat = null
+  let bestDist = 5.8
+  for (const e of Object.values(bot.entities)) {
+    if (!e || !e.position || e === bot.entity) continue
+    const n = (e.name || '').toLowerCase()
+    if (!HOSTILE_MOB_NAMES.has(n)) continue
+    if (Math.abs(e.position.y - botPos.y) > 3) continue
+    const d = botPos.distanceTo(e.position)
+    if (d < bestDist) {
+      bestDist = d
+      threat = e
+    }
+  }
+  if (!threat) return
+
+  lastSelfDefendAt = now
+  const tName = (threat.name || '').toLowerCase()
+  console.log(`[Defensa] ¡${tName} atacándome mientras hago "${currentMode}" (${bestDist.toFixed(1)}m)! Defendiéndome...`)
+  if (bot.health <= 15) await tryEatIfNeeded(true)
+  await equipBestWeapon()
+
+  if (tName === 'creeper' && bestDist <= 4.5) {
+    const away = botPos.minus(threat.position)
+    const len = Math.hypot(away.x, away.z) || 1
+    const retreat = botPos.offset((away.x / len) * 5, 0, (away.z / len) * 5).floored()
+    bot.pathfinder.setMovements(safeMovements)
+    bot.pathfinder.setGoal(new GoalNear(retreat.x, retreat.y, retreat.z, 1), true)
+    if (bot.inventory.slots[45]?.name === 'shield') {
+      try { bot.activateItem(true) } catch (_) {}
+      setTimeout(() => { try { if (bot) bot.deactivateItem() } catch (_) {} }, 600)
+    }
+    return
+  }
+
+  try {
+    await bot.lookAt(threat.position.offset(0, threat.height ? threat.height * 0.7 : 1, 0), true)
+    if (bestDist <= 3.6) {
+      bot.attack(threat)
+    }
+  } catch (_) {}
+}
+
+async function resumeActiveTaskAfterSpawn(justDied) {
+  if (!bot || !bot.entity || !bot._client || bot._client.state !== 'play') return
+
+  // 1. Si acaba de morir, primero intenta recuperar su loot si está cerca (<= 80 bloques)
+  if (justDied) {
+    const deathWp = waypoints.getWaypoint('ultima_muerte')
+    const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+    if (deathWp && (!deathWp.dimension || deathWp.dimension === dim)) {
+      const dist = bot.entity.position.distanceTo(new Vec3(deathWp.x, deathWp.y, deathWp.z))
+      if (dist > 3 && dist <= 80) {
+        console.log(`[Supervivencia] Recuperando mi loot de la muerte (${Math.round(dist)}m) antes de continuar...`)
+        bot.chat('¡Ya reviví vos! Voy primero por mis cosas donde morí y luego sigo con lo que estaba haciendo.')
+        try {
+          bot.pathfinder.setMovements(safeMovements)
+          await bot.pathfinder.goto(new GoalNear(deathWp.x, deathWp.y, deathWp.z, 2))
+          await sleep(1200)
+          await equipBestArmorAndOffhand()
+          await equipBestWeapon()
+        } catch (_) {}
+      }
+    }
+  }
+
+  if (!bot || !bot._client || bot._client.state !== 'play') return
+
+  // 2. Retoma la tarea que tenía pendiente antes de morir o desconectarse
+  if (pendingResumeMine) {
+    const resume = { ...pendingResumeMine }
+    console.log(`[Retomar] Retomando minería automática de ${resume.label}...`)
+    startMiningTask(resume.label, resume.blockNames, resume.maxCount).catch(() => {})
+    return
+  }
+
+  if (activeUserTask) {
+    const task = { ...activeUserTask }
+    console.log(`[Retomar] Retomando tarea pendiente: ${task.label}...`)
+    bot.chat(`¡Retomando mi tarea pendiente: ${task.label}!`)
+    if (task.kind === 'build') {
+      builder.buildStructure(task.params)
+        .then(() => { if (activeUserTask && activeUserTask.kind === 'build') activeUserTask = null })
+        .catch(() => {})
+    } else if (task.kind === 'autonomous') {
+      startAutonomousPlayMode().catch(() => {})
+    } else if (task.kind === 'worker') {
+      startBaseWorkerMode().catch(() => {})
+    } else if (task.kind === 'patrol') {
+      startPatrolMode().catch(() => {})
+    } else if (task.kind === 'farm') {
+      startFarmingTask().catch(() => {})
+    }
+  }
+}
+
 let lastEssentialsCheckAt = 0
+const failedAutoCraftUntil = new Map()
 async function autoMaintainEssentials(force = false) {
   if (!bot || !bot.entity || !bot.registry?.itemsByName) return false
   if (isBusyAction || bot.currentWindow || bot.targetDigBlock) return false
@@ -413,13 +530,65 @@ async function autoMaintainEssentials(force = false) {
     return true
   }
 
-  // 5. Pico automático si no trae ninguno
-  const hasPick = inv.some((i) => i.name.endsWith('_pickaxe'))
-  if (!hasPick && hasWood && (countName('diamond') >= 3 || countName('iron_ingot') >= 3 || countName('cobblestone') >= 3)) {
-    const pickName = countName('diamond') >= 3 ? 'diamond_pickaxe' : countName('iron_ingot') >= 3 ? 'iron_pickaxe' : 'stone_pickaxe'
-    console.log(`[Auto-Equipo] Sin pico, crafteando ${pickName}...`)
-    await survival.craftItem(pickName, 1, null)
-    return true
+  // 5. Herramientas completas automáticas: pico, hacha, pala y azada
+  const toolSpecs = [
+    { suffix: '_pickaxe', kind: 'pickaxe', cost: 3 },
+    { suffix: '_axe', kind: 'axe', cost: 3 },
+    { suffix: '_shovel', kind: 'shovel', cost: 1 },
+    { suffix: '_hoe', kind: 'hoe', cost: 2 }
+  ]
+  for (const spec of toolSpecs) {
+    const hasTool = inv.some((i) => i.name.endsWith(spec.suffix))
+    if (!hasTool && hasWood) {
+      let tier = null
+      if (countName('diamond') >= spec.cost && (spec.kind === 'pickaxe' || countName('diamond') >= 6)) tier = 'diamond'
+      else if (countName('iron_ingot') >= spec.cost) tier = 'iron'
+      else if (countName('cobblestone') >= spec.cost || countName('cobbled_deepslate') >= spec.cost) tier = 'stone'
+      if (tier) {
+        const toolName = `${tier}_${spec.kind}`
+        if (!force && (failedAutoCraftUntil.get(toolName) || 0) > now) continue
+        console.log(`[Auto-Equipo] Sin ${spec.kind}, crafteando ${toolName}...`)
+        const ok = await survival.craftItem(toolName, 1, null)
+        if (!ok) failedAutoCraftUntil.set(toolName, Date.now() + 120000)
+        return true
+      }
+    }
+  }
+
+  // 6. Cubo de agua automático (para MLG water drop y apagar fuego/lava)
+  const hasWaterBucket = countName('water_bucket') > 0
+  if (!hasWaterBucket) {
+    let hasEmptyBucket = countName('bucket') > 0
+    if (!hasEmptyBucket && countName('iron_ingot') >= 3) {
+      console.log('[Auto-Equipo] Sin cubo de agua, crafteando bucket con hierro...')
+      hasEmptyBucket = await survival.craftItem('bucket', 1, null)
+    }
+    const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+    if (hasEmptyBucket && !dim.includes('nether')) {
+      const waterBlock = bot.findBlock({
+        maxDistance: 24,
+        matching: (b) => b && b.name === 'water' && b.metadata === 0
+      })
+      if (waterBlock) {
+        console.log(`[Auto-Equipo] Llenando cubo de agua en ${formatCoords(waterBlock.position)}...`)
+        try {
+          bot.pathfinder.setMovements(safeMovements)
+          await Promise.race([
+            bot.pathfinder.goto(new GoalNear(waterBlock.position.x, waterBlock.position.y, waterBlock.position.z, 3)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 8000))
+          ])
+          const bucketItem = bot.inventory.items().find((i) => i.name === 'bucket')
+          if (bucketItem) {
+            await bot.equip(bucketItem, 'hand')
+            await bot.lookAt(waterBlock.position.offset(0.5, 0.5, 0.5), true)
+            bot.activateItem()
+            await sleep(250)
+            console.log('[Auto-Equipo] ¡Cubo de agua listo para MLG y emergencias!')
+            return true
+          }
+        } catch (_) {}
+      }
+    }
   }
 
   // 6. Armadura faltante si tiene diamantes o hierro suficientes
@@ -558,6 +727,157 @@ async function ensureNetherGoldArmor() {
   } catch (_) {}
 }
 
+async function ensureFullToolKit() {
+  if (!bot || !bot.entity || !bot.registry?.itemsByName) return
+  stopCurrentTasks('idle')
+  const myToken = taskCancelToken
+
+  const getInv = () => bot.inventory.items()
+  const countName = (n) => getInv().filter((i) => i.name === n).reduce((a, b) => a + b.count, 0)
+  const hasSuffix = (s) => getInv().some((i) => i.name.endsWith(s))
+
+  bot.chat('¡Va pue! Revisando y preparando mi kit completo (espada, pico, hacha, pala, azada y cubo con agua)...')
+  console.log('[Kit-Herramientas] Verificando kit completo de 6 herramientas...')
+
+  // 1. Si no tiene madera/palos, primero revisa o consigue madera cerca
+  const hasAnyWood = () => getInv().some((i) => i.name.endsWith('_log') || i.name.endsWith('_planks') || i.name === 'stick')
+  if (!hasAnyWood()) {
+    console.log('[Kit-Herramientas] Sin madera, buscando troncos cercanos...')
+    const logBlk = bot.findBlock({
+      maxDistance: 28,
+      matching: (b) => b && b.name && b.name.endsWith('_log')
+    })
+    if (logBlk) {
+      try {
+        bot.pathfinder.setMovements(safeMovements)
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(logBlk.position.x, logBlk.position.y, logBlk.position.z, 2)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000))
+        ])
+        for (let dy = 0; dy < 4; dy++) {
+          if (myToken !== taskCancelToken) return
+          const b = bot.blockAt(logBlk.position.offset(0, dy, 0))
+          if (b && b.name && b.name.endsWith('_log') && bot.canDigBlock(b)) {
+            await equipFromList(AXE_PRIORITY)
+            await bot.dig(b, true)
+            await sleep(120)
+          }
+        }
+        await sleep(300)
+      } catch (_) {}
+    }
+  }
+
+  // 2. Si no tiene hierro ni piedra para herramientas, pica un poco de piedra cercana
+  const hasStoneOrIron = () =>
+    countName('diamond') >= 3 || countName('iron_ingot') >= 3 ||
+    countName('cobblestone') >= 10 || countName('cobbled_deepslate') >= 10
+  if (!hasStoneOrIron() && hasSuffix('_pickaxe')) {
+    console.log('[Kit-Herramientas] Consiguiendo piedra cercana para fabricar herramientas...')
+    for (let i = 0; i < 10; i++) {
+      if (myToken !== taskCancelToken) return
+      const st = bot.findBlock({
+        maxDistance: 18,
+        matching: (b) => b && (b.name === 'stone' || b.name === 'cobblestone' || b.name === 'deepslate')
+      })
+      if (!st) break
+      try {
+        bot.pathfinder.setMovements(safeMovements)
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(st.position.x, st.position.y, st.position.z, 3)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000))
+        ])
+        await equipFromList(PICKAXE_PRIORITY)
+        await bot.dig(st, true)
+        await sleep(120)
+      } catch (_) { break }
+    }
+  }
+
+  // 3. Craftea cada herramienta faltante con el mejor material disponible (cofres + inventario)
+  const required = [
+    { suffix: '_pickaxe', kind: 'pickaxe', es: 'pico', cost: 3 },
+    { suffix: '_sword', kind: 'sword', es: 'espada', cost: 2 },
+    { suffix: '_axe', kind: 'axe', es: 'hacha', cost: 3 },
+    { suffix: '_shovel', kind: 'shovel', es: 'pala', cost: 1 },
+    { suffix: '_hoe', kind: 'hoe', es: 'azada', cost: 2 }
+  ]
+
+  const craftedList = []
+  for (const req of required) {
+    if (myToken !== taskCancelToken) return
+    if (hasSuffix(req.suffix)) continue
+
+    let tier = 'stone'
+    if (countName('diamond') >= req.cost && (req.kind === 'pickaxe' || req.kind === 'sword' || countName('diamond') >= 8)) {
+      tier = 'diamond'
+    } else if (countName('iron_ingot') >= req.cost) {
+      tier = 'iron'
+    } else if (countName('cobblestone') < req.cost && countName('cobbled_deepslate') < req.cost) {
+      tier = 'wooden'
+    }
+
+    const ok = await survival.craftItem(`${tier}_${req.kind}`, 1, null)
+    if (ok) {
+      craftedList.push(req.es)
+    } else if (tier !== 'stone') {
+      const okStone = await survival.craftItem(`stone_${req.kind}`, 1, null)
+      if (okStone) craftedList.push(req.es)
+      else {
+        const okWood = await survival.craftItem(`wooden_${req.kind}`, 1, null)
+        if (okWood) craftedList.push(req.es)
+      }
+    }
+  }
+
+  // 4. Asegurar cubo con agua
+  if (countName('water_bucket') === 0) {
+    let hasBucket = countName('bucket') > 0
+    if (!hasBucket) {
+      hasBucket = await survival.craftItem('bucket', 1, null)
+    }
+    const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+    if (hasBucket && !dim.includes('nether')) {
+      const waterBlock = bot.findBlock({
+        maxDistance: 32,
+        matching: (b) => b && b.name === 'water' && b.metadata === 0
+      })
+      if (waterBlock) {
+        try {
+          bot.pathfinder.setMovements(safeMovements)
+          await Promise.race([
+            bot.pathfinder.goto(new GoalNear(waterBlock.position.x, waterBlock.position.y, waterBlock.position.z, 3)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 12000))
+          ])
+          const bItem = getInv().find((i) => i.name === 'bucket')
+          if (bItem) {
+            await bot.equip(bItem, 'hand')
+            await bot.lookAt(waterBlock.position.offset(0.5, 0.5, 0.5), true)
+            bot.activateItem()
+            await sleep(250)
+            if (countName('water_bucket') > 0) craftedList.push('cubo con agua')
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  const missing = []
+  if (!hasSuffix('_sword')) missing.push('espada')
+  if (!hasSuffix('_pickaxe')) missing.push('pico')
+  if (!hasSuffix('_axe')) missing.push('hacha')
+  if (!hasSuffix('_shovel')) missing.push('pala')
+  if (!hasSuffix('_hoe')) missing.push('azada')
+  if (countName('water_bucket') === 0) missing.push('cubo con agua')
+
+  if (myToken === taskCancelToken) currentMode = 'guard'
+  if (missing.length === 0) {
+    bot.chat(`¡Kit completo listo vos!${craftedList.length ? ` Conseguí/crafteé: ${craftedList.join(', ')}.` : ' Ya traigo mis 6 herramientas y cubo con agua.'}`)
+  } else {
+    bot.chat(`Listo lo que pude${craftedList.length ? ` (${craftedList.join(', ')})` : ''}, aún me faltó: ${missing.join(', ')} (sin agua/hierro/madera cerca).`)
+  }
+}
+
 let lastAutoSleepAt = 0
 async function tryAutoSleepAtNight() {
   if (!bot || !bot.entity || !bot.time || currentMode !== 'guard' || isBusyAction || bot.isSleeping) return
@@ -584,7 +904,10 @@ async function tryAutoSleepAtNight() {
       new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 6000))
     ])
     await bot.sleep(bedBlock)
-    bot.chat('Ya se hizo de noche vos, me echo una pestañita pue.')
+    const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+    waypoints.setWaypoint('casa', bedBlock.position, dim)
+    console.log(`[Casa] Casa actualizada automáticamente al spawn de la cama en ${formatCoords(bedBlock.position)}`)
+    bot.chat('Ya se hizo de noche vos, me echo una pestañita pue (guardé mi casa aquí en la cama).')
   } catch (_) {}
 }
 
@@ -609,6 +932,7 @@ function reportStatusAndInventory() {
 
 async function startBaseWorkerMode() {
   stopCurrentTasks('idle')
+  activeUserTask = { kind: 'worker', params: {}, label: 'trabajo de base' }
   const myToken = taskCancelToken
   bot.chat('¡Modo trabajador activado vos! Voy a cosechar, fundir minerales/carne y ordenar cofres...')
   console.log('[Base] Iniciando ciclo autónomo de mantenimiento de base...')
@@ -630,6 +954,7 @@ async function startBaseWorkerMode() {
 
 async function startAutonomousPlayMode() {
   stopCurrentTasks('idle')
+  activeUserTask = { kind: 'autonomous', params: {}, label: 'modo aprendizaje autónomo' }
   const myToken = taskCancelToken
   bot.chat('¡Modo jugador autónomo activado vos! Voy a jugar, mejorar mi equipo y aprender solo. Di "para" cuando quieras.')
   console.log('[Autónomo] Iniciando ciclo de juego y auto-aprendizaje...')
@@ -679,22 +1004,53 @@ async function startAutonomousPlayMode() {
         if (myToken !== taskCancelToken) return
       }
 
-      // 6. Elegir siguiente objetivo de progresión (madera -> carbón -> hierro -> diamante)
-      const invNames = new Set(bot.inventory.items().map((i) => i.name))
-      const hasWood = bot.inventory.items().some((i) => i.name.endsWith('_log') || i.name.endsWith('_planks'))
-      const hasCoal = invNames.has('coal') || invNames.has('charcoal')
-      const hasIronPick = invNames.has('iron_pickaxe') || invNames.has('diamond_pickaxe') || invNames.has('netherite_pickaxe')
+      // 6. Currículo autónomo progresivo (estilo Voyager): elige la siguiente meta real y aprende de ella
+      const currBefore = learner.evaluateCurriculum(bot)
+      const goal = currBefore.nextGoal
+      const startedAt = Date.now()
+      console.log(`[Autónomo] Ciclo ${cycle}: Progreso ${currBefore.progressPct}% -> Meta: "${goal.title}" (${goal.action.kind})`)
 
-      let nextGoal = 'hierro'
-      if (!hasWood) nextGoal = 'madera'
-      else if (!hasCoal) nextGoal = 'carbon'
-      else if (hasIronPick && cycle % 2 === 0) nextGoal = 'diamante'
-
-      console.log(`[Autónomo] Ciclo ${cycle}: objetivo elegido -> ${nextGoal}`)
-      await startMiningTask(nextGoal, SEARCH_PRESETS[nextGoal], 8)
+      let stepOk = true
+      try {
+        if (goal.action.kind === 'wood_and_pick') {
+          await startMiningTask('madera', SEARCH_PRESETS.madera, 12)
+          if (myToken !== taskCancelToken) return
+          await survival.craftItemUniversal('pico de piedra', 1)
+        } else if (goal.action.kind === 'food') {
+          await gathering.startHuntFoodTask(5)
+        } else if (goal.action.kind === 'iron_gear') {
+          await startMiningTask('hierro', SEARCH_PRESETS.hierro, 16)
+          if (myToken !== taskCancelToken) return
+          await survival.smeltInNearestFurnace(null)
+          await survival.craftItemUniversal('pico de hierro', 1)
+          await survival.craftItemUniversal('escudo', 1)
+          await survival.craftMissingArmor('iron')
+        } else if (goal.action.kind === 'diamond_armor') {
+          await startMiningTask('diamante', SEARCH_PRESETS.diamante, 16)
+          if (myToken !== taskCancelToken) return
+          await survival.craftMissingArmor('diamond')
+        } else if (goal.action.kind === 'enchant') {
+          await survival.enchantGearAtNearestTable()
+        } else {
+          const oreLabel = goal.action.label || 'diamante'
+          await startMiningTask(oreLabel, SEARCH_PRESETS[oreLabel] || SEARCH_PRESETS.diamante, goal.action.count || 12)
+        }
+      } catch (err) {
+        stepOk = false
+        console.log(`[Autónomo] Error ejecutando meta "${goal.title}": ${err.message}`)
+      }
       if (myToken !== taskCancelToken) return
 
-      memory.recordEvent('autonomous_cycle', `Ciclo ${cycle}: objetivo ${nextGoal}`, true)
+      const currAfter = learner.evaluateCurriculum(bot)
+      const unlockedNew = currAfter.completedIds.length > currBefore.completedIds.length
+      memory.recordSkillOutcome(goal.id, stepOk || unlockedNew, Date.now() - startedAt)
+      memory.recordEvent('autonomous_cycle', `Meta ${goal.title} (${currAfter.progressPct}%)`, stepOk)
+      if (unlockedNew) {
+        bot.chat(`¡Nivel superado vos! Completé "${goal.title}" (Progreso: ${currAfter.progressPct}%).`)
+        learner.reflectOnEvent('milestone', { goal: goal.title, progressPct: currAfter.progressPct }).catch(() => {})
+      } else if (!stepOk) {
+        learner.reflectOnEvent('goal_failed', { goal: goal.title, pos: formatCoords(bot.entity.position) }).catch(() => {})
+      }
       await sleep(1500)
     }
   } finally {
@@ -702,16 +1058,19 @@ async function startAutonomousPlayMode() {
   }
 }
 
+let stuckEscalation = 0
 async function checkAntiStuckWhileMoving() {
   if (
     !bot || !bot.entity || !bot.pathfinder || isBusyAction || bot.currentWindow ||
     bot.targetDigBlock || bot.pathfinder.isMining() || bot.pathfinder.isBuilding()
   ) {
     lastMoveCheckPos = null
+    stuckEscalation = 0
     return
   }
   if (!bot.pathfinder.isMoving()) {
     lastMoveCheckPos = null
+    stuckEscalation = 0
     return
   }
 
@@ -720,31 +1079,120 @@ async function checkAntiStuckWhileMoving() {
   if (!lastMoveCheckPos) {
     lastMoveCheckPos = curPos
     lastMoveProgressAt = now
+    stuckEscalation = 0
     return
   }
 
   const horizDist = Math.hypot(curPos.x - lastMoveCheckPos.x, curPos.z - lastMoveCheckPos.z)
-  if (horizDist >= 0.35) {
+  if (horizDist >= 0.35 || Math.abs(curPos.y - lastMoveCheckPos.y) >= 0.45) {
     lastMoveCheckPos = curPos
     lastMoveProgressAt = now
+    stuckEscalation = 0
     return
   }
 
-  // Si lleva >1.4s intentando moverse sin avanzar, intenta destrabarse (puerta, paso lateral o salto)
-  if (now - lastMoveProgressAt >= 1400 && now - lastUnstuckAt >= 1600) {
+  // Instintos universales de destrabe (como en la mina):
+  // 1) abrir puerta o saltar hacia adelante
+  // 2) saltar + strafe lateral
+  // 3) si está atrapado en hoyo/esquina: hacer pilar arriba o picar bloque natural que estorba
+  if (now - lastMoveProgressAt >= 1300 && now - lastUnstuckAt >= 1500) {
     lastUnstuckAt = now
+    stuckEscalation++
     const openedDoor = await tryAutoOpenNearbyDoor(true)
-    if (!openedDoor) {
+    if (openedDoor) {
+      lastMoveProgressAt = now
+      return
+    }
+
+    if (stuckEscalation === 1) {
+      bot.setControlState('forward', true)
+      if (bot.entity.onGround) bot.setControlState('jump', true)
+      setTimeout(() => {
+        try {
+          if (!bot) return
+          bot.setControlState('forward', false)
+          bot.setControlState('jump', false)
+        } catch (_) {}
+      }, 360)
+    } else if (stuckEscalation === 2) {
       const strafeDir = Math.random() < 0.5 ? 'left' : 'right'
       bot.setControlState(strafeDir, true)
+      bot.setControlState('forward', true)
       if (bot.entity.onGround) bot.setControlState('jump', true)
       setTimeout(() => {
         try {
           if (!bot) return
           bot.setControlState(strafeDir, false)
+          bot.setControlState('forward', false)
           bot.setControlState('jump', false)
         } catch (_) {}
-      }, 280)
+      }, 420)
+    } else {
+      // Nivel 3+: instinto de minero -> si está en hoyo hace pilar hacia arriba, o rompe bloque natural enfrente
+      const feet = bot.entity.position.floored()
+      const around = [feet.offset(1, 0, 0), feet.offset(-1, 0, 0), feet.offset(0, 0, 1), feet.offset(0, 0, -1)]
+      const blockedSides = around.filter((p) => {
+        const b = bot.blockAt(p)
+        return b && b.boundingBox === 'block'
+      }).length
+
+      const aboveHead = bot.blockAt(feet.offset(0, 2, 0))
+      const underFeet = bot.blockAt(feet.offset(0, -1, 0))
+      const fillItem = bot.inventory.items().find((i) =>
+        ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'oak_planks', 'spruce_planks'].includes(i.name)
+      )
+
+      if (blockedSides >= 3 && fillItem && underFeet && underFeet.boundingBox === 'block' && (!aboveHead || aboveHead.boundingBox !== 'block')) {
+        console.log(`[Instinto] Atrapado en hoyo en ${formatCoords(feet)}, saltando y poniendo bloque debajo...`)
+        try {
+          await bot.equip(fillItem, 'hand')
+          await bot.lookAt(feet.offset(0.5, -0.5, 0.5), true)
+          bot.setControlState('jump', true)
+          await sleep(220)
+          await bot.placeBlock(underFeet, new Vec3(0, 1, 0))
+          await sleep(140)
+          bot.setControlState('jump', false)
+          stuckEscalation = 0
+        } catch (_) {
+          try { bot.setControlState('jump', false) } catch (_) {}
+        }
+      } else {
+        // Rompe bloque natural frente al bot si le tapa el paso (tierra, hojas, piedra, grava, nieve)
+        const yaw = bot.entity.yaw || 0
+        const fx = -Math.sin(yaw)
+        const fz = -Math.cos(yaw)
+        const frontPos = feet.offset(Math.round(fx), 0, Math.round(fz))
+        const frontHead = frontPos.offset(0, 1, 0)
+        const breakable = (b) => b && b.boundingBox === 'block' && bot.canDigBlock(b) &&
+          (b.name.includes('dirt') || b.name.includes('grass') || b.name.includes('leaves') ||
+           b.name.includes('gravel') || b.name.includes('sand') || b.name.includes('snow') ||
+           b.name === 'stone' || b.name === 'cobblestone' || b.name === 'deepslate')
+        const targetB = breakable(bot.blockAt(frontHead)) ? bot.blockAt(frontHead)
+          : breakable(bot.blockAt(frontPos)) ? bot.blockAt(frontPos) : null
+        if (targetB) {
+          console.log(`[Instinto] Rompiendo obstáculo ${targetB.name} en ${formatCoords(targetB.position)} para destrabarme...`)
+          try {
+            await bot.lookAt(targetB.position.offset(0.5, 0.5, 0.5), true)
+            await Promise.race([
+              bot.dig(targetB, true),
+              new Promise((_, reject) => setTimeout(() => { try { bot.stopDigging() } catch (_) {} reject(new Error('t')) }, 4000))
+            ])
+            stuckEscalation = 0
+          } catch (_) {}
+        } else {
+          // Último recurso: salto fuerte hacia atrás/lado
+          bot.setControlState('back', true)
+          bot.setControlState('jump', true)
+          setTimeout(() => {
+            try {
+              if (!bot) return
+              bot.setControlState('back', false)
+              bot.setControlState('jump', false)
+            } catch (_) {}
+          }, 400)
+          stuckEscalation = 0
+        }
+      }
     }
     lastMoveProgressAt = now
   }
@@ -763,8 +1211,12 @@ function hasSolidGroundBelow(pos, maxDepth = 6) {
   return false
 }
 
-function stopCurrentTasks(newMode = 'idle') {
+function stopCurrentTasks(newMode = 'idle', keepResume = false) {
   taskCancelToken++
+  if (!keepResume) {
+    pendingResumeMine = null
+    activeUserTask = null
+  }
   currentMode = newMode
   isLooting = false
   duelPlayerName = null
@@ -1047,6 +1499,24 @@ function findNearestThreat(allies) {
     const radius = matchesForced ? 28 : DEFEND_RADIUS
     if (distToBot > radius && minDistToAlly > radius) continue
 
+    // Ignora mobs en cuevas subterráneas o pisos/colinas a distinta altura (> 5 bloques de Y)
+    if (!matchesForced && Math.abs(entity.position.y - botPos.y) > 5) continue
+
+    // Ignora mobs detrás de paredes cerradas o bajo el suelo (sin línea de visión directa)
+    if (!matchesForced && distToBot > 4.5 && bot.world && typeof bot.world.raycast === 'function') {
+      const eyePos = botPos.offset(0, 1.62, 0)
+      const targetPos = entity.position.offset(0, entity.height ? entity.height * 0.6 : 0.9, 0)
+      const vec = targetPos.minus(eyePos)
+      const len = vec.norm()
+      if (len > 0.5) {
+        const hit = bot.world.raycast(eyePos, vec.scaled(1 / len), len - 0.6)
+        if (hit && hit.position) {
+          const hitBlock = bot.blockAt(hit.position)
+          if (hitBlock && hitBlock.boundingBox === 'block') continue
+        }
+      }
+    }
+
     const score = matchesForced ? distToBot - 100 : Math.min(distToBot, minDistToAlly)
     if (score < bestScore) {
       bestScore = score
@@ -1209,9 +1679,10 @@ async function guardTick() {
     const dist = bot.entity.position.distanceTo(threat.position)
     const threatName = (threat.name || '').toLowerCase()
     const hasShieldOffhand = bot.inventory.slots[45]?.name === 'shield'
+    const combatAdvice = learner.getCombatAdvice(threatName)
 
-    // Retiro táctico + escudo si un Creeper está cerca
-    if (threatName === 'creeper' && dist <= 4.5) {
+    // Retiro táctico + escudo si un Creeper está cerca o si la táctica aprendida recomienda shield_kite
+    if ((threatName === 'creeper' || combatAdvice.tactic === 'shield_kite') && dist <= 4.5 && (threatName === 'creeper' || bot.health <= 14)) {
       const awayVec = bot.entity.position.minus(threat.position)
       const len = Math.hypot(awayVec.x, awayVec.z) || 1
       const retreatPos = bot.entity.position.offset((awayVec.x / len) * 5, 0, (awayVec.z / len) * 5).floored()
@@ -1224,14 +1695,21 @@ async function guardTick() {
       return
     }
 
-    // Bloqueo breve con escudo ante esqueletos/saqueadores mientras se acerca
-    if ((threatName === 'skeleton' || threatName === 'stray' || threatName === 'bogged' || threatName === 'pillager') && dist > ATTACK_RANGE && dist <= 15 && hasShieldOffhand) {
-      try { bot.activateItem(true) } catch (_) {}
-      setTimeout(() => { try { if (bot) bot.deactivateItem() } catch (_) {} }, 350)
+    // Bloqueo breve con escudo + strafing lateral ante esqueletos/saqueadores mientras se acerca
+    if ((threatName === 'skeleton' || threatName === 'stray' || threatName === 'bogged' || threatName === 'pillager') && dist > ATTACK_RANGE && dist <= 15) {
+      const strafeDir = (Math.floor(Date.now() / 650) % 2 === 0) ? 'left' : 'right'
+      try {
+        bot.setControlState(strafeDir, true)
+        setTimeout(() => { try { if (bot) bot.setControlState(strafeDir, false) } catch (_) {} }, 260)
+      } catch (_) {}
+      if (hasShieldOffhand) {
+        try { bot.activateItem(true) } catch (_) {}
+        setTimeout(() => { try { if (bot) bot.deactivateItem() } catch (_) {} }, 350)
+      }
     }
 
-    // Si tiene arco y el enemigo está lejos (ej. Shulker o esqueleto), dispara flecha
-    if (dist >= BOW_MIN_RANGE && dist <= BOW_MAX_RANGE && hasBowAndArrows()) {
+    // Si tiene arco y el enemigo está lejos (o la táctica aprendida prefiere distancia), dispara flecha
+    if ((dist >= BOW_MIN_RANGE || combatAdvice.tactic === 'ranged') && dist <= BOW_MAX_RANGE && hasBowAndArrows()) {
       await shootBowAt(threat)
       return
     }
@@ -1245,13 +1723,20 @@ async function guardTick() {
         lastAttackAt = now
         try {
           await bot.lookAt(threat.position.offset(0, threat.height ? threat.height * 0.7 : 1, 0), true)
-          // Golpe crítico: pequeño salto antes del golpe si está en suelo firme
+          // Golpe crítico real (+50% daño): salta y golpea justo al empezar a caer
           if (bot.entity.onGround && (!inTheEnd || hasSolidGroundBelow(bot.entity.position, 3))) {
             bot.setControlState('jump', true)
-            setTimeout(() => bot.setControlState('jump', false), 140)
+            await sleep(110)
+            bot.setControlState('jump', false)
+            await sleep(140)
           }
-          bot.attack(threat)
-        } catch (_) {}
+          if (bot && threat && threat.isValid !== false && bot.entity.position.distanceTo(threat.position) <= ATTACK_RANGE + 0.7) {
+            await bot.lookAt(threat.position.offset(0, threat.height ? threat.height * 0.7 : 1, 0), true)
+            bot.attack(threat)
+          }
+        } catch (_) {
+          try { bot.setControlState('jump', false) } catch (_) {}
+        }
       }
     } else {
       bot.pathfinder.setMovements(safeMovements)
@@ -1289,7 +1774,14 @@ async function guardTick() {
 }
 
 async function startMiningTask(label, blockNames, maxCount = 16) {
-  return miner.startSmartMiningTask(label, blockNames, maxCount)
+  pendingResumeMine = { label, blockNames, maxCount }
+  try {
+    await miner.startSmartMiningTask(label, blockNames, maxCount)
+  } finally {
+    if (bot && bot._client && bot._client.state === 'play') {
+      pendingResumeMine = null
+    }
+  }
 }
 
 async function depositInNearestChest(depositAll = false) {
@@ -1607,7 +2099,10 @@ async function sleepInNearestBed(username) {
     await bot.pathfinder.goto(new GoalNear(bedBlock.position.x, bedBlock.position.y, bedBlock.position.z, 2))
     if (myToken !== taskCancelToken) return
     await bot.sleep(bedBlock)
-    bot.chat('¡A mimir pue! Buenas noches vos.')
+    const dimStr = bot.game ? String(bot.game.dimension) : 'overworld'
+    waypoints.setWaypoint('casa', bedBlock.position, dimStr)
+    console.log(`[Casa] Casa actualizada automáticamente al spawn de la cama en ${formatCoords(bedBlock.position)}`)
+    bot.chat(`¡A mimir pue! Guardé mi casa aquí en la cama (${formatCoords(bedBlock.position)}).`)
   } catch (err) {
     bot.chat(`No pude dormir: ${err.message}`)
   } finally {
@@ -1971,7 +2466,13 @@ async function dropItemsForPlayer(username, filterKeyword = null) {
 
   let dropped = 0
   for (const item of items) {
-    if (filterKeyword && !item.name.includes(filterKeyword)) continue
+    if (filterKeyword) {
+      if (filterKeyword.startsWith('exact:')) {
+        if (item.name !== filterKeyword.slice(6)) continue
+      } else if (!item.name.includes(filterKeyword)) {
+        continue
+      }
+    }
     try {
       await bot.tossStack(item)
       dropped++
@@ -2009,31 +2510,74 @@ const helperCtx = {
   sleep,
   formatCoords,
   memory,
-  waypoints
+  waypoints,
+  learner
 }
 
 const survival = createSurvivalHelpers(helperCtx)
 const gathering = createGatheringHelpers(helperCtx)
 const chests = createChestHelpers(helperCtx)
 const builder = createBuilderHelpers(helperCtx)
-const miner = createMinerHelpers(helperCtx)
+const miner = createMinerHelpers({
+  ...helperCtx,
+  onReturnHomeDeposit: () => chests.depositInventorySmart(14, false)
+})
 
 async function goToCoords(x, y, z, label = null) {
-  stopCurrentTasks('idle')
+  stopCurrentTasks('travel')
   const myToken = taskCancelToken
+  const target = new Vec3(x, y, z)
   const desc = label ? `${label} (${x}, ${y}, ${z})` : `X: ${x}, Y: ${y}, Z: ${z}`
   bot.chat(`¡Voy caminando hacia ${desc} vos! Di "para" si quieres que me detenga.`)
 
   try {
-    bot.pathfinder.setMovements(safeMovements)
-    await bot.pathfinder.goto(new GoalNear(x, y, z, 2))
-    if (myToken !== taskCancelToken) return false
-    bot.chat(`¡Llegué a ${desc} pue!`)
-    return true
-  } catch (err) {
-    if (myToken === taskCancelToken) {
-      bot.chat(`No pude llegar a ${desc}: ${err.message}`)
+    for (let leg = 0; leg < 16; leg++) {
+      if (myToken !== taskCancelToken || !bot || !bot.entity) return false
+      const curPos = bot.entity.position
+      const rem = curPos.distanceTo(target)
+      if (rem <= 3.5) {
+        bot.chat(`¡Llegué a ${desc} pue!`)
+        return true
+      }
+      const stepDist = Math.min(40, rem)
+      const dir = target.minus(curPos)
+      const stepTarget = rem <= 42
+        ? target
+        : curPos.offset((dir.x / rem) * stepDist, 0, (dir.z / rem) * stepDist).floored()
+
+      try {
+        bot.pathfinder.setMovements(safeMovements)
+        await Promise.race([
+          bot.pathfinder.goto(new GoalNear(stepTarget.x, stepTarget.y, stepTarget.z, 2)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 18000))
+        ])
+      } catch (err) {
+        if (myToken !== taskCancelToken) return false
+        const msg = err && err.message ? err.message : ''
+        // Si el objetivo cambió momentáneamente o hubo timeout, reintenta el siguiente tramo
+        if (msg.includes('goal was changed') || msg.includes('timeout')) {
+          await sleep(250)
+          continue
+        }
+        // Si no encontró ruta con safeMovements (ej. tapado en cueva), intenta con digMovements
+        try {
+          bot.pathfinder.setMovements(digMovements)
+          await Promise.race([
+            bot.pathfinder.goto(new GoalNear(stepTarget.x, stepTarget.y, stepTarget.z, 2)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 18000))
+          ])
+        } catch (err2) {
+          if (myToken !== taskCancelToken) return false
+          bot.chat(`No pude llegar a ${desc}: ${err2.message}`)
+          return false
+        }
+      }
     }
+    if (bot && bot.entity && bot.entity.position.distanceTo(target) <= 6) {
+      bot.chat(`¡Llegué a ${desc} pue!`)
+      return true
+    }
+    bot.chat(`Me acerqué bastante a ${desc}, estoy en ${formatCoords(bot.entity.position)}.`)
     return false
   } finally {
     if (myToken === taskCancelToken) currentMode = 'guard'
@@ -2191,16 +2735,20 @@ async function executeAiAction(action, username) {
         radius: Number(args.radius) || 12
       })
       break
-    case 'build_structure':
-      await builder.buildStructure({
+    case 'build_structure': {
+      const bParams = {
         type: String(args.type || 'casa'),
         material: String(args.material || 'piedra'),
-        width: Number(args.width) || 7,
-        length: Number(args.length) || 7,
-        height: Number(args.height) || 4,
+        width: Number(args.width) || null,
+        length: Number(args.length) || null,
+        height: Number(args.height) || null,
         username
-      })
+      }
+      activeUserTask = { kind: 'build', params: bParams, label: `construir ${bParams.type} de ${bParams.material}` }
+      await builder.buildStructure(bParams)
+      if (activeUserTask && activeUserTask.kind === 'build') activeUserTask = null
       break
+    }
     case 'clear_area':
       await builder.clearArea({
         radius: Number(args.radius) || 4,
@@ -2336,6 +2884,14 @@ async function handleChatMessage(username, rawMessage) {
   const text = normalizeText(cleanRawMessage || rawMessage)
   pushChatHistory(username, cleanRawMessage || rawMessage)
 
+  // Mirar de forma natural al jugador que le habla si no está ocupado picando o peleando
+  if (!fromPanel && bot && bot.entity && !bot.targetDigBlock && currentEnemyId === null) {
+    const speaker = bot.players[username]?.entity
+    if (speaker && speaker.position && bot.entity.position.distanceTo(speaker.position) <= 14) {
+      bot.lookAt(speaker.position.offset(0, 1.6, 0), false).catch(() => {})
+    }
+  }
+
   if (/(escucha todo|responde a todo|modo libre)/.test(text)) {
     onlyRespondWhenAddressed = false
     bot.chat('Va pue, ahora escucho todos los mensajes del chat. Di "gemini solo cuando te llame" para volver a ignorar pláticas.')
@@ -2379,8 +2935,13 @@ async function handleChatMessage(username, rawMessage) {
     await survival.enchantGearAtNearestTable()
     return
   }
-  if (/(que has aprendido|tu memoria|que sabes|aprendizaje)/.test(text)) {
-    bot.chat(memory.formatLearnedSummaryForChat())
+  if (/(crea|haz|craftea|fabrica|consigue|prepara).*(herramienta|herramientas|kit|utiles)/.test(text)) {
+    await ensureFullToolKit()
+    return
+  }
+  if (/(que has aprendido|tu memoria|que sabes|aprendizaje|progreso|curr[ií]culo)/.test(text)) {
+    const curr = learner.evaluateCurriculum(bot)
+    bot.chat(`Progreso: ${curr.progressPct}% (Siguiente meta: ${curr.nextGoal.title}). ${memory.formatLearnedSummaryForChat()}`)
     return
   }
   if (/(juega solo|aprende solo|modo autonomo|haz tu vida|juega por tu cuenta)/.test(text)) {
@@ -2617,11 +3178,14 @@ async function handleChatMessage(username, rawMessage) {
     await builder.replaceBlocksNearby({ fromMaterial, toMaterial, radius: 12 })
     return
   }
-  const buildStructMatch = text.match(/\b(?:construye|hazme|haz|arma|edifica)\s+(?:un |una )?(casa|torre|muro|pared|piso|plataforma|techo)(?:\s+de\s+([a-z0-9_ ]+))?/)
+  const buildStructMatch = text.match(/\b(?:construye|hazme|haz|arma|edifica)\s+(?:un |una )?(casa|torre|muro|pared|piso|plataforma|techo|castillo|mansion|piramide|coliseo|arena|templo|catedral|rascacielos|faro|fortaleza|muralla)(?:\s+de\s+([a-z0-9_ ]+))?/)
   if (buildStructMatch) {
     const structType = buildStructMatch[1]
     const material = buildStructMatch[2] ? buildStructMatch[2].trim() : 'piedra'
-    await builder.buildStructure({ type: structType, material, username })
+    const bParams = { type: structType, material, username }
+    activeUserTask = { kind: 'build', params: bParams, label: `construir ${structType} de ${material}` }
+    await builder.buildStructure(bParams)
+    if (activeUserTask && activeUserTask.kind === 'build') activeUserTask = null
     return
   }
   if (/\b(aplana|nivela|limpia el terreno|limpia esta zona|despeja)\b/.test(text)) {
@@ -2723,8 +3287,21 @@ async function handleChatMessage(username, rawMessage) {
 
   // 15. Soltar ítems / comer / gestos
   if (/(dame|suelta|tira|dropea)/.test(text)) {
-    if (/espada/.test(text)) await dropItemsForPlayer(username, 'sword')
+    if (/\btodo\b/.test(text)) await dropItemsForPlayer(username, null)
+    else if (/diamantes?/.test(text)) await dropItemsForPlayer(username, 'exact:diamond')
+    else if (/hierro/.test(text)) await dropItemsForPlayer(username, 'iron')
+    else if (/oro/.test(text)) await dropItemsForPlayer(username, 'gold')
+    else if (/carbon/.test(text)) await dropItemsForPlayer(username, 'coal')
+    else if (/esmeraldas?/.test(text)) await dropItemsForPlayer(username, 'exact:emerald')
+    else if (/redstone/.test(text)) await dropItemsForPlayer(username, 'redstone')
+    else if (/lapis/.test(text)) await dropItemsForPlayer(username, 'lapis_lazuli')
+    else if (/madera|tronco|tablones/.test(text)) await dropItemsForPlayer(username, 'planks')
+    else if (/piedra|adoquin/.test(text)) await dropItemsForPlayer(username, 'cobblestone')
+    else if (/comida|carne|pan/.test(text)) await dropItemsForPlayer(username, 'cooked_')
+    else if (/antorchas?/.test(text)) await dropItemsForPlayer(username, 'torch')
+    else if (/espada/.test(text)) await dropItemsForPlayer(username, 'sword')
     else if (/pico/.test(text)) await dropItemsForPlayer(username, 'pickaxe')
+    else if (/hacha/.test(text)) await dropItemsForPlayer(username, 'axe')
     else await dropItemsForPlayer(username, null)
     return
   }
@@ -2778,7 +3355,15 @@ async function handleChatMessage(username, rawMessage) {
   }
 }
 
+let reconnectAttempts = 0
+let wasDeadBeforeSpawn = false
+let isMainTickRunning = false
+let watchdogLastPos = null
+let watchdogLastMoveAt = Date.now()
+let watchdogLastInvSig = ''
+
 function stopTimers() {
+  isMainTickRunning = false
   if (tickEndInterval) {
     clearInterval(tickEndInterval)
     tickEndInterval = null
@@ -2793,13 +3378,76 @@ function stopTimers() {
   }
 }
 
-function scheduleReconnect(reason, delayMs = 6000) {
+function scheduleReconnect(reason, delayMs = 4000) {
   if (isShuttingDown || reconnectTimer) return
-  console.log(`[Reconexión] Reconectando en ${Math.round(delayMs / 1000)} segundos (motivo: ${reason})...`)
+  const effectiveDelay = Math.min(30000, Math.round(delayMs * Math.pow(1.5, Math.min(reconnectAttempts, 5))))
+  reconnectAttempts++
+  console.log(`[Reconexión] Intento #${reconnectAttempts} en ${Math.round(effectiveDelay / 1000)}s (motivo: ${reason})...`)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     if (!isShuttingDown) startBot()
-  }, delayMs)
+  }, effectiveDelay)
+}
+
+let lastServerPacketAt = Date.now()
+let busyActionSince = 0
+
+async function checkActivityWatchdog() {
+  if (!bot || !bot.entity || !bot._client || bot._client.state !== 'play') return
+
+  // 1. Si isBusyAction quedó atorado >18s por algún cuelgue, lo libera automáticamente
+  if (isBusyAction) {
+    if (!busyActionSince) busyActionSince = Date.now()
+    else if (Date.now() - busyActionSince > 18000) {
+      console.log('[Watchdog] isBusyAction bloqueado >18s, liberando automáticamente...')
+      isBusyAction = false
+      busyActionSince = 0
+    }
+  } else {
+    busyActionSince = 0
+  }
+
+  // 2. Detector de socket silencioso/muerto con ViaProxy (>30s sin recibir ningún paquete)
+  if (Date.now() - lastServerPacketAt > 30000) {
+    lastServerPacketAt = Date.now()
+    console.log('[Watchdog] Más de 30s sin paquetes del servidor/ViaProxy. Reconectando automáticamente...')
+    stopTimers()
+    try { bot.end('socket_silence') } catch (_) {}
+    scheduleReconnect('socket_silence', 3500)
+    return
+  }
+
+  const activeModes = new Set(['mine', 'build', 'bridge', 'farm', 'worker', 'gather', 'travel'])
+  if (!activeModes.has(currentMode)) {
+    watchdogLastPos = bot.entity.position.clone()
+    watchdogLastMoveAt = Date.now()
+    return
+  }
+
+  const pos = bot.entity.position
+  const invSig = bot.inventory.items().map((i) => `${i.name}:${i.count}`).join(',')
+  const isDigging = Boolean(bot.targetDigBlock)
+
+  if (!watchdogLastPos || pos.distanceTo(watchdogLastPos) > 0.6 || invSig !== watchdogLastInvSig || isDigging) {
+    watchdogLastPos = pos.clone()
+    watchdogLastInvSig = invSig
+    watchdogLastMoveAt = Date.now()
+    return
+  }
+
+  // Si lleva más de 75 segundos completamente congelado en una tarea activa, lo destraba o reinicia
+  if (Date.now() - watchdogLastMoveAt > 75000) {
+    watchdogLastMoveAt = Date.now()
+    console.log(`[Watchdog] Bot congelado >75s en modo "${currentMode}" en ${formatCoords(pos)}. Intentando recuperación automática...`)
+    try { bot.stopDigging() } catch (_) {}
+    try { bot.pathfinder.setGoal(null) } catch (_) {}
+    try { bot.clearControlStates() } catch (_) {}
+    if (currentMode === 'mine' && pendingResumeMine) {
+      const resume = { ...pendingResumeMine }
+      console.log(`[Watchdog] Reiniciando expedición de minería (${resume.label})...`)
+      startMiningTask(resume.label, resume.blockNames, resume.maxCount).catch(() => {})
+    }
+  }
 }
 
 function startBot() {
@@ -2821,6 +3469,58 @@ function startBot() {
         return originalChat(msg)
       }
       bot._chatLoggedWrapped = true
+    }
+
+    // Blindaje global anti-congelamiento para TODOS los módulos (goto, placeBlock, craft y silencio de socket)
+    lastServerPacketAt = Date.now()
+    if (bot._client && !bot._packetWatchAttached) {
+      bot._packetWatchAttached = true
+      bot._client.on('packet', () => { lastServerPacketAt = Date.now() })
+    }
+    if (bot.pathfinder && typeof bot.pathfinder.goto === 'function' && !bot.pathfinder._gotoTimeoutWrapped) {
+      const origGoto = bot.pathfinder.goto.bind(bot.pathfinder)
+      bot.pathfinder.goto = (goal) => {
+        let t = null
+        return Promise.race([
+          origGoto(goal),
+          new Promise((_, reject) => {
+            t = setTimeout(() => {
+              try { bot.pathfinder.setGoal(null) } catch (_) {}
+              reject(new Error('global_goto_timeout'))
+            }, 16000)
+          })
+        ]).finally(() => { if (t) clearTimeout(t) })
+      }
+      bot.pathfinder._gotoTimeoutWrapped = true
+    }
+    if (typeof bot.placeBlock === 'function' && !bot._placeTimeoutWrapped) {
+      const origPlace = bot.placeBlock.bind(bot)
+      bot.placeBlock = (ref, face) => {
+        let t = null
+        return Promise.race([
+          origPlace(ref, face),
+          new Promise((_, reject) => {
+            t = setTimeout(() => reject(new Error('global_place_timeout')), 4000)
+          })
+        ]).finally(() => { if (t) clearTimeout(t) })
+      }
+      bot._placeTimeoutWrapped = true
+    }
+    if (typeof bot.craft === 'function' && !bot._craftTimeoutWrapped) {
+      const origCraft = bot.craft.bind(bot)
+      bot.craft = (recipe, count, table) => {
+        let t = null
+        return Promise.race([
+          origCraft(recipe, count, table),
+          new Promise((_, reject) => {
+            t = setTimeout(() => {
+              try { if (bot.currentWindow) bot.closeWindow(bot.currentWindow) } catch (_) {}
+              reject(new Error('global_craft_timeout'))
+            }, 7500)
+          })
+        ]).finally(() => { if (t) clearTimeout(t) })
+      }
+      bot._craftTimeoutWrapped = true
     }
 
     bot.digTime = (block) => {
@@ -2883,15 +3583,27 @@ function startBot() {
   })
 
   bot.on('death', () => {
-    stopCurrentTasks('guard')
+    wasDeadBeforeSpawn = true
+    // Conserva activeUserTask y pendingResumeMine para retomar automáticamente al revivir
+    stopCurrentTasks('guard', true)
     if (bot.entity && bot.entity.position) {
       const dim = bot.game ? bot.game.dimension : 'overworld'
       const saved = waypoints.setWaypoint('ultima_muerte', bot.entity.position, dim)
-      memory.recordDanger(bot.entity.position, dim, 'muerte')
-      memory.recordEvent('death', `Morí en X:${saved.x} Y:${saved.y} Z:${saved.z} (${dim})`, false)
-      aiBrain.reflectLesson(`Morí en X:${saved.x} Y:${saved.y} Z:${saved.z} (${dim}) en modo ${currentMode} con comida=${bot.food}`)
-        .then((lesson) => { if (lesson) memory.addLesson(lesson) })
-        .catch(() => {})
+      const nearMob = bot.nearestEntity((e) => e && e !== bot.entity && e.position && HOSTILE_MOB_NAMES.has((e.name || '').toLowerCase()) && bot.entity.position.distanceTo(e.position) <= 10)
+      const killerMob = nearMob ? (nearMob.name || '').toLowerCase() : null
+      if (killerMob) {
+        memory.recordCombatOutcome(killerMob, { died: true, damageTaken: 10 })
+      }
+      memory.recordDanger(bot.entity.position, dim, killerMob ? `muerte_${killerMob}` : 'muerte')
+      memory.recordEvent('death', `Morí en X:${saved.x} Y:${saved.y} Z:${saved.z} (${dim})${killerMob ? ` por ${killerMob}` : ''}`, false)
+      learner.reflectOnEvent('death', {
+        pos: `X:${saved.x} Y:${saved.y} Z:${saved.z}`,
+        dim,
+        mode: currentMode,
+        food: bot.food,
+        mob: killerMob,
+        cause: killerMob ? `matado por ${killerMob}` : `muerte en modo ${currentMode}`
+      }).catch(() => {})
       console.log(`[Muerte] Guardado waypoint ultima_muerte en X:${saved.x} Y:${saved.y} Z:${saved.z} (${dim})`)
       setTimeout(() => {
         try {
@@ -2901,6 +3613,8 @@ function startBot() {
     }
   })
 
+  let mlgBusy = false
+  let lastAutoJumpAt = 0
   bot.on('physicsTick', () => {
     tpsTicksCount++
     const now = Date.now()
@@ -2909,6 +3623,73 @@ function startBot() {
       estimatedTps = Math.min(20, tpsTicksCount / elapsedSec)
       tpsTicksCount = 0
       lastTpsSampleAt = now
+    }
+
+    // Auto-Jump tipo Minecraft: si choca horizontalmente contra un bloque de 1 de altura al caminar, salta al instante
+    if (
+      bot && bot.entity && bot.entity.onGround && bot.entity.isCollidedHorizontally &&
+      bot.pathfinder && bot.pathfinder.isMoving() && !bot.targetDigBlock &&
+      now - lastAutoJumpAt > 350
+    ) {
+      const feet = bot.entity.position.floored()
+      const yaw = bot.entity.yaw || 0
+      const front = feet.offset(Math.round(-Math.sin(yaw)), 0, Math.round(-Math.cos(yaw)))
+      const bFront = bot.blockAt(front)
+      const bAbove1 = bot.blockAt(front.offset(0, 1, 0))
+      const bAbove2 = bot.blockAt(front.offset(0, 2, 0))
+      const bHead2 = bot.blockAt(feet.offset(0, 2, 0))
+      if (
+        bFront && bFront.boundingBox === 'block' &&
+        (!bAbove1 || bAbove1.boundingBox !== 'block') &&
+        (!bAbove2 || bAbove2.boundingBox !== 'block') &&
+        (!bHead2 || bHead2.boundingBox !== 'block')
+      ) {
+        lastAutoJumpAt = now
+        try {
+          bot.setControlState('jump', true)
+          setTimeout(() => { try { if (bot) bot.setControlState('jump', false) } catch (_) {} }, 180)
+        } catch (_) {}
+      }
+    }
+
+    // MLG Water Bucket automático al caer desde altura (0 daño por caída)
+    if (!mlgBusy && bot && bot.entity && !bot.entity.onGround && bot.entity.velocity.y < -0.62) {
+      const dim = bot.game ? String(bot.game.dimension) : ''
+      if (!dim.includes('nether')) {
+        const waterBucket = bot.inventory.items().find((i) => i.name === 'water_bucket')
+        if (waterBucket) {
+          const feet = bot.entity.position.floored()
+          let groundBlock = null
+          for (let dy = 1; dy <= 4; dy++) {
+            const b = bot.blockAt(feet.offset(0, -dy, 0))
+            if (b && b.boundingBox === 'block') {
+              groundBlock = b
+              break
+            }
+          }
+          if (groundBlock) {
+            mlgBusy = true
+            ;(async () => {
+              try {
+                await bot.equip(waterBucket, 'hand')
+                await bot.lookAt(groundBlock.position.offset(0.5, 1, 0.5), true)
+                bot.activateItem()
+                console.log(`[MLG] ¡Water bucket clutch en ${formatCoords(groundBlock.position)}!`)
+                await sleep(650)
+                const emptyBucket = bot.inventory.items().find((i) => i.name === 'bucket')
+                if (emptyBucket && bot.entity) {
+                  await bot.equip(emptyBucket, 'hand')
+                  await bot.lookAt(groundBlock.position.offset(0.5, 1, 0.5), true)
+                  bot.activateItem()
+                }
+              } catch (_) {
+              } finally {
+                setTimeout(() => { mlgBusy = false }, 1200)
+              }
+            })()
+          }
+        }
+      }
     }
   })
 
@@ -2929,35 +3710,60 @@ function startBot() {
 
     const dim = bot.game ? bot.game.dimension : 'desconocida'
     const gm = bot.game ? bot.game.gameMode : 'desconocido'
+    const justDied = wasDeadBeforeSpawn
+    // Solo inicializar "casa" al hacer spawn si está en superficie (Y >= 50) o si viene de reaparecer en su cama tras morir
+    if (bot.entity && bot.entity.position && (justDied || (!waypoints.getWaypoint('casa') && bot.entity.position.y >= 50))) {
+      waypoints.setWaypoint('casa', bot.entity.position, String(dim))
+      console.log(`[Casa] Waypoint "casa" actualizado en el spawn ${formatCoords(bot.entity.position)}`)
+    }
+    wasDeadBeforeSpawn = false
     console.log(`[spawn] ${bot.username} conectado en ${formatCoords(bot.entity.position)} (dim: ${dim}, gamemode: ${gm})`)
     bot.chat('¡Qué pasó vos! Ya llegó Gemini de Chiapas pue, listo pa darle con todo. Háblenme normal en el chat.')
 
     equipBestArmorAndOffhand()
     equipBestWeapon()
 
+    reconnectAttempts = 0
+    watchdogLastPos = bot.entity.position.clone()
+    watchdogLastMoveAt = Date.now()
+
     stopTimers()
 
     tickEndInterval = setInterval(() => {
       if (bot && bot._client && bot._client.state === 'play') {
-        bot._client.write('tick_end', {})
+        try { bot._client.write('tick_end', {}) } catch (_) {}
       }
     }, 50)
 
-    mainInterval = setInterval(() => {
-      tryAutoOpenNearbyDoor().catch(() => {})
-      checkAntiStuckWhileMoving().catch(() => {})
-      tryExtinguishFireWithWater().catch(() => {})
-      tryEmergencyTotemAndPotion().catch(() => {})
-      ensureNetherGoldArmor().catch(() => {})
-      tryAutoSleepAtNight().catch(() => {})
-      autoMaintainEssentials(false).catch(() => {})
-      // Supervivencia global: comer automáticamente a partir de vida <= 16 o hambre <= 17
-      const isDiggingNow = Boolean(bot && (bot.targetDigBlock || bot.pathfinder?.isMining()))
-      if (bot && bot.entity && !isBusyAction && !bot.currentWindow && (!isDiggingNow || bot.health <= 10) && (bot.health <= 16 || bot.food <= 17)) {
-        tryEatIfNeeded(false).catch(() => {})
+    mainInterval = setInterval(async () => {
+      if (isMainTickRunning) return
+      isMainTickRunning = true
+      try {
+        await tryAutoOpenNearbyDoor().catch(() => {})
+        await checkAntiStuckWhileMoving().catch(() => {})
+        await tryExtinguishFireWithWater().catch(() => {})
+        await tryEmergencyTotemAndPotion().catch(() => {})
+        await ensureNetherGoldArmor().catch(() => {})
+        await tryAutoSleepAtNight().catch(() => {})
+        await autoMaintainEssentials(false).catch(() => {})
+        await checkActivityWatchdog().catch(() => {})
+        await defendImmediateSelfThreat().catch(() => {})
+        // Supervivencia global: comer automáticamente a partir de vida <= 16 o hambre <= 17
+        const isDiggingNow = Boolean(bot && (bot.targetDigBlock || bot.pathfinder?.isMining()))
+        if (bot && bot.entity && !isBusyAction && !bot.currentWindow && (!isDiggingNow || bot.health <= 10) && (bot.health <= 16 || bot.food <= 17)) {
+          await tryEatIfNeeded(false).catch(() => {})
+        }
+        await guardTick().catch((err) => console.error('[Loop] Error:', err))
+      } finally {
+        isMainTickRunning = false
       }
-      guardTick().catch((err) => console.error('[Loop] Error:', err))
     }, MAIN_LOOP_MS)
+
+    if (pendingResumeMine || activeUserTask || justDied) {
+      setTimeout(() => {
+        resumeActiveTaskAfterSpawn(justDied).catch(() => {})
+      }, 3500)
+    }
   })
 
   bot.on('kicked', (reason, loggedIn) => {
@@ -2989,9 +3795,9 @@ function startBot() {
 
   bot.on('end', (reason) => {
     console.log(`[end] Conexión terminada. Motivo: ${reason}`)
-    stopCurrentTasks('guard')
+    stopCurrentTasks('guard', true)
     stopTimers()
-    scheduleReconnect(reason || 'end')
+    scheduleReconnect(reason || 'end', 3500)
   })
 }
 
@@ -3331,7 +4137,36 @@ startDashboardServer({
       },
       waypoints: waypoints.listWaypoints(),
       chat: serverChatFeed,
-      memorySummary: memory.buildMemorySummaryForAI()
+      memorySummary: memory.buildMemorySummaryForAI(),
+      learning: learner.getDashboardLearningData(bot)
+    }
+  },
+  onDropItem: async ({ name }) => {
+    if (!bot || !bot.entity || bot._client?.state !== 'play' || !name) return
+    const stack = bot.inventory.items().find((i) => i.name === String(name))
+    if (!stack) return
+    try {
+      await bot.tossStack(stack)
+      console.log(`[PanelWeb] Soltado 1 stack de ${stack.name} (${stack.count})`)
+    } catch (err) {
+      console.log(`[PanelWeb] No pude soltar ${stack.name}: ${err.message}`)
+    }
+  },
+  onLearning: async ({ op, index }) => {
+    if (op === 'delete_lesson') {
+      memory.deleteLesson(Number(index))
+    } else if (op === 'clear_dangers') {
+      memory.clearDangerZones()
+      console.log('[Aprendizaje] Zonas peligrosas limpiadas desde PanelWeb.')
+    } else if (op === 'reflect') {
+      const pos = bot && bot.entity ? formatCoords(bot.entity.position) : 'desconocida'
+      const curr = learner.evaluateCurriculum(bot)
+      await learner.reflectOnEvent('manual_reflection', {
+        pos,
+        mode: currentMode,
+        goal: curr.nextGoal?.title,
+        progressPct: curr.progressPct
+      })
     }
   },
   onCommand: (cmd) => {
