@@ -17,9 +17,11 @@ Diseñado para jugar con reflejos y logística superiores a un jugador normal: a
   - **Combate adaptativo (`combatStats`)**: registra kills, muertes y daño recibido por tipo de mob para adaptar automáticamente la táctica (`melee`, `shield_kite` o `ranged`).
   - **Evasión activa de peligros (`dangerZones`)**: evita volver a zonas donde murió o encontró lava/rutas bloqueadas.
   - **Rendimiento de habilidades (`skills`)**: registra tasa de éxito y duración promedio de cada rutina.
+  - **Auto-ajuste en tiempo real (`tuning`)**: mide velocidad real (`blq/min`) y tasa de acierto sobre ViaProxy para ajustar automáticamente `placeDelayMs` entre `10ms` y `85ms`.
 
-### 2. Minería Autónoma Pro (`lib/miner.js`)
+### 2. Minería Autónoma Pro y Minero de Netherite (`lib/miner.js`)
 - **Branch Mining profesional (ramales cada 3 bloques)**: baja en escalera segura `1x3` hasta la capa óptima (`Y = -52` diamantes/redstone, `Y = -16` oro, `Y = 16` hierro, `Y = 48` carbón/cobre) y abre pasillos paralelos cada 3 bloques para exponer ~3× más vetas.
+- **Modo Minero de Netherite (`Y = 15` en el Nether)**: verifica dimensión Nether, equipa armadura de oro contra Piglins, revisa **2 bloques adelante contra lava rápida del Nether** y mina *Ancient Debris* (`!mina netherite`).
 - **Límite duro anti-bedrock**: jamás pica hacia abajo en `Y <= -54`, ignora menas pegadas a bedrock (`Y <= -56`) y sube en escalera o pilar vertical si cae a `Y <= -55`.
 - **Doble pico inteligente**: reserva el pico con *Fortune* / mejores encantamientos exclusivamente para menas valiosas y usa un pico secundario para piedra/deepslate común. Nunca pica minerales con espada.
 - **Verificación real de drops**: confirma que cada mineral valioso entró al inventario; si quedó en un hueco, despeja el corredor `1x2` para recogerlo.
@@ -28,7 +30,14 @@ Diseñado para jugar con reflejos y logística superiores a un jugador normal: a
   - Al terminar la expedición, **pasa primero a recoger todos sus cofres temporales de la mina**, rompe el cofre vacío, sube a la superficie, viaja por tramos de 40 bloques hasta `"casa"` (sin límite de 140m) y deposita automáticamente todo en los cofres de la base.
 - **Supervivencia subterránea**: escape inmediato de asfixia por grava/arena, escudo contra lagos de lava (`isOverLava`), defensa *hit-and-run* + escudo contra Creepers en cueva, auto-crafteo de antorchas y picos de repuesto, y descarte de basura cuando se llena la mochila.
 
-### 3. Mega-Constructor Imparable y 7 Planos Monumentales (`lib/builder.js`, `lib/blueprints.js`)
+### 3. Mega-Constructor en Ráfaga, Arquitecto IA e Importador `.schem`/`.litematic` (`lib/builder.js`, `lib/blueprints.js`, `lib/ai-builder.js`, `lib/schematics.js`)
+- **Construcción en Ráfaga (*Burst-Place*) + Locomoción Directa**: coloca en ráfaga continua todos los bloques al alcance (`<= 4.35` bloques) sin esperar A*, usa locomoción vectorial directa en distancias cortas y bloquea **un solo material uniforme** abundante en la zona (`cobblestone` en superficie, `cobbled_deepslate` bajo tierra, o los tablones del bosque cercano).
+- **Persistencia en disco (`active_build.json`)**: recuerda coordenadas exactas, dimensiones y bloque; al reiniciar escanea el progreso real en el mundo y continúa donde se quedó (`!sigue construyendo la casa`).
+- **Acabados reales**: coloca antorchas interiores en cada piso y puertas en la entrada principal al terminar.
+- **Arquitecto 3D por IA (`lib/ai-builder.js`)**: diseña y construye cualquier estructura que pidas (`!diseña y construye un barco pirata`) usando primitivas (`boxes`, `cylinders`, `domes`, `pyramids`, `roofs`, `blocks`) hasta 5,000 bloques y guarda el plano en `schematics/ai_<nombre>.json`.
+- **Importador de `.schem` / `.litematic` / `.json` (`lib/schematics.js`)**: coloca archivos en `schematics/` y constrúyelos con `!construye plano <nombre>`.
+- **Portal al Nether automático**: `!construye portal al nether` arma el marco `4×5`, lo enciende con mechero y guarda el waypoint `"portal_nether"`.
+- **Recolección masiva automática**: si se queda sin material en inventario y cofres, abre cantera o tala árboles hasta juntar **10 stacks (`640 bloques`)** y regresa solo a seguir la obra.
 - **Casa grande de 2 pisos por defecto**: mínimo `11×11×8` (Planta Baja con entrada `2×3`, escalera interior, Entrepiso con hueco de escalera, Planta Alta con ventanas panorámicas y techo).
 - **Anclado a sus patas + cofres siempre adentro**: toma exactamente el nivel `Y` donde está parado como base del primer piso, reemplaza solo 1 capa de suelo (`Y - 1`), detecta todos los cofres/hornos/mesas/camas cercanos (radio 14) y ajusta tamaño/origen para envolverlos todos adentro sin romper ninguno.
 - **7 Mega-Construcciones monumentales (1,200 – 2,400+ bloques)**:
@@ -46,7 +55,14 @@ Diseñado para jugar con reflejos y logística superiores a un jugador normal: a
   - **Auto-recolección de materiales (`gatherMaterialForBuild`)**: si se queda sin material en inventario y cofres, busca hasta 48 bloques alrededor (e incluso excava fuera de la casa hasta llegar a la capa de piedra si está sobre llanura de tierra) y regresa a continuar la obra.
 - También soporta **reemplazo masivo de materiales** (`reemplaza madera por piedra`) y **aplanado de terreno** (`aplana`).
 
-### 4. Combate Pro, Movimiento Fluido y Supervivencia (`bot.js`, `lib/survival.js`)
+### 4. Combate Pro, Boss Hunter, Guardaespaldas, Explorador y Pesca AFK (`bot.js`, `lib/survival.js`)
+- **Cazador de Bosses y Raids (`!caza boss`, `!mata al dragon`, `!mata al wither`, `!defiende raid`)**: bebe pociones, destruye cristales del End primero, dispara arco con *strafing* lateral y mete *Jump-Crits* cuerpo a cuerpo.
+- **Modo Guardaespaldas Pro (`!guardaespaldas`)**: te escolta de cerca con escudo, arco y antorchas, y rescata tu loot automáticamente si caes.
+- **Modo Explorador / Cartógrafo (`!explora`)**: camina en espiral descubriendo aldeas, portales en ruinas, dungeons/spawners, geodas y strongholds, guardando un waypoint por cada hallazgo.
+- **Granja de Pesca AFK (`!pesca afk`)**: pesca continua con su mejor caña encantada depositando libros encantados, monturas y tesoros en el cofre cercano.
+- **Auto-reparación con *Mending***: si una herramienta con *Mending* baja de 30% de durabilidad, la equipa y recoge orbes de XP cercanos para repararla.
+- **Cola de Misiones (*Task Queue*)**: encadena órdenes con `luego`, `despues` o `;` (ej. `!mina 32 hierro, luego cocina, luego guarda todo`) o gestiónalas en vivo desde el Panel Web.
+- **Equipo Multi-Bot (`start-team.ps1`)**: lanza 2 o 3 bots coordinados (`GeminiMiner`, `GeminiBuilder`, `GeminiGuard`) en puertos `3000..3002` compartiendo `waypoints.json`, `memory.json` y cofres.
 - **MLG Water Bucket automático**: detecta caídas rápidas (`velocity.y < -0.62`), equipa la cubeta de agua, la coloca justo antes del impacto y la recoge al instante (**0 daño por caída**).
 - **Cubo de agua y Kit Completo de 6 herramientas obligatorio**: mantiene y craftea automáticamente **espada, pico, hacha, pala, azada y cubo con agua** (llena el cubo en la fuente de agua más cercana y jamás los deposita al vaciar inventario).
 - **Combate nivel Pro**:
@@ -73,14 +89,23 @@ Diseñado para jugar con reflejos y logística superiores a un jugador normal: a
 - **Encantamiento automático** en mesa de encantamientos, **hornos automáticos**, **granja/cosecha/siembra**, **caza y reproducción de animales**, **patrullaje de base** y **comercio con aldeanos**.
 
 ### 7. Consola Web de Operaciones en Vivo (`lib/dashboard.js` — `http://127.0.0.1:3000`)
-Interfaz de pantalla completa (`100vh`) en 3 columnas con 6 pestañas:
-- **`CONSOLE`**: logs en vivo filtrables por categoría (`MINING`, `CHESTS`, `COMBAT`, `AI`, `CHAT`, `ERR`), búsqueda, pausa y caja de comandos.
-- **`MINIMAP`**: mapa topográfico estilo Minecraft con biomas/terreno real, **zoom independiente con rueda del mouse**, arrastre (*pan*), rastro del bot, menas, cofres, lava, mobs y **doble clic para caminar** a cualquier coordenada.
-- **`PLAYERS & MOBS`**: jugadores online (ping, distancia, Follow/PvP) y entidades cercanas.
-- **`WORLD & CHAT`**: gráfica en vivo de TPS y diamantes/hora, luz, ciclo día/noche, gestor CRUD de Waypoints y chat directo del servidor.
-- **`BRAIN`**: árbol visual del currículo Voyager (8 niveles `DONE`/`ACTIVE`/`LOCKED`), reglas y reflexiones aprendidas (con botón `Del` y `Reflect Now`), tácticas de combate aprendidas por mob, zonas peligrosas y botón **`Start Auto-Learn Mode`**.
-- **`CONTROL`**: pad manual W/A/S/D + Jump/Sneak/Attack/Eat/Patrol/Trade.
-- **Inventario interactivo**: durabilidad visual de armadura/herramientas y botón **`Drop`** de 1 clic junto a cada ítem para soltar stacks al instante.
+Interfaz de pantalla completa (`100vh`) en 3 columnas con cero parpadeo (`setHtmlIfChanged`) y 7 pestañas:
+- **`CONSOLE`**: logs en vivo filtrables por categoría, búsqueda, pausa, caja de comandos con **historial `↑ / ↓`** y **Mission Queue** en la barra lateral.
+- **`MINIMAP`**: mapa topográfico estilo Minecraft con zoom independiente, pan, doble clic para caminar y **filtros de capas** (`Mobs`, `Ores`, `Chests`, `Lava`, `Trail`).
+- **`BUILDER`**: selector de material, botones de 1 clic para las 8 mega-construcciones + `Portal Nether`, **AI 3D Architect** y lista de `schematics/` con botón **`Build`**.
+- **`BRAIN`**: currículo Voyager (8 niveles), velocidad récord (`blq/min`) y `placeDelayMs` auto-ajustado, tasa de éxito, capas `Y` óptimas analizadas, tasa de éxito por habilidad/decisión, reglas aprendidas y tácticas de combate.
+- **`WORLD & CHAT`**: gráfica en vivo de TPS y diamantes/hora, Waypoints CRUD y chat del servidor.
+- **`PLAYERS & MOBS`** y **`CONTROL`**: jugadores online, entidades cercanas y pad manual W/A/S/D.
+- **Inventario Pro**: buscador en tiempo real, botones **`Eq`** (equipar) y **`Drop`** por ítem, botón **`Junk`** (tirar basura) y barra de **Live Construction**.
+
+---
+
+## Pruebas automatizadas
+
+```bash
+npm test
+```
+Ejecuta [test/run-tests.js](test/run-tests.js) verificando sintaxis de todos los módulos, los 7 mega-planos, el importador de schematics, el motor de memoria/auto-tuning y el currículo de 8 niveles.
 
 ---
 
