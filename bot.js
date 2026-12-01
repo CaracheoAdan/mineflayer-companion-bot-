@@ -516,8 +516,8 @@ async function autoBootstrapFreshBot() {
     .filter((i) => Boolean(bot.registry?.foodsByName?.[i.name]) && !['rotten_flesh', 'spider_eye', 'pufferfish', 'poisonous_potato'].includes(i.name))
     .reduce((a, b) => a + b.count, 0)
 
-  // Solo pico de hierro (o mejor) + comida son obligatorios; si ya los tiene, construye de inmediato sin perder tiempo
-  if (hasIronOrBetterPick && foodCount >= 4) {
+  // Solo pico de hierro (o mejor) es obligatorio; comida solo si tiene 0 y hambre < 14
+  if (hasIronOrBetterPick && (foodCount >= 1 || bot.food >= 14)) {
     lastBootstrapAt = Date.now()
     return
   }
@@ -1718,7 +1718,11 @@ async function checkAntiStuckWhileMoving() {
 
       if (targetB) {
         console.log(`[Destrabe] Rompiendo ${targetB.name} en ${formatCoords(targetB.position)} para seguir avanzando...`)
+        const savedGoal = bot.pathfinder.goal
         try {
+          // Pausa pathfinder un instante para que no gire la cabeza y aborte bot.dig()
+          bot.pathfinder.setGoal(null)
+          bot.clearControlStates()
           await equipBestToolForBlock(targetB)
           await bot.lookAt(targetB.position.offset(0.5, 0.5, 0.5), true)
           await Promise.race([
@@ -1738,7 +1742,22 @@ async function checkAntiStuckWhileMoving() {
             }
           }
           stuckEscalation = 0
-        } catch (_) {}
+        } catch (_) {
+          // Si no se pudo romper (ej. protegido o sin alcance), retrocede y salta para rodear
+          bot.setControlState('back', true)
+          bot.setControlState('jump', true)
+          setTimeout(() => {
+            try {
+              if (!bot) return
+              bot.setControlState('back', false)
+              bot.setControlState('jump', false)
+            } catch (_) {}
+          }, 380)
+        } finally {
+          if (savedGoal && bot && bot.pathfinder && !bot.pathfinder.goal) {
+            try { bot.pathfinder.setGoal(savedGoal) } catch (_) {}
+          }
+        }
       } else {
         // Si no hay bloque rompible enfrente (ej: atrapado en hoyo), intenta pilar o retroceder y saltar
         const around = [feet.offset(1, 0, 0), feet.offset(-1, 0, 0), feet.offset(0, 0, 1), feet.offset(0, 0, -1)]
