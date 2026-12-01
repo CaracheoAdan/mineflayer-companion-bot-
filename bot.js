@@ -472,7 +472,17 @@ async function resumeActiveTaskAfterSpawn(justDied) {
       startPatrolMode().catch(() => {})
     } else if (task.kind === 'farm') {
       startFarmingTask().catch(() => {})
+    } else if (task.kind === 'bodyguard' && task.params?.username) {
+      startBodyguardMode(task.params.username).catch(() => {})
     }
+    return
+  }
+
+  // 3. Si se reinició el proceso de Node y había una construcción guardada en disco (active_build.json), la reanuda
+  const savedBuild = builder.loadActiveBuild()
+  if (savedBuild) {
+    console.log(`[Retomar] Detectada obra pendiente en disco (${savedBuild.type} de ${savedBuild.chosenBlock}), retomando...`)
+    builder.resumeSavedBuild().catch(() => {})
   }
 }
 
@@ -930,20 +940,77 @@ function reportStatusAndInventory() {
   bot.chat(`Vida ${hp}/20, hambre ${food}/20, armadura: ${armorNames.length}/4. Traigo: ${topItems || 'nada'}.`)
 }
 
+let bodyguardTargetName = null
+async function startBodyguardMode(username) {
+  stopCurrentTasks('guard')
+  bodyguardTargetName = username
+  autoTorchEnabled = true
+  isDefendEnabled = true
+  activeUserTask = { kind: 'bodyguard', params: { username }, label: `escoltar a ${username}` }
+  const myToken = taskCancelToken
+  bot.chat(`¡Modo Guardaespaldas Pro activado para ${username}! Te cubro con escudo, arco, antorchas y rescato tu loot si caes. Di "para" para detenerme.`)
+  console.log(`[Escolta] Modo Guardaespaldas activado para ${username}`)
+
+  let lastKnownOwnerPos = null
+  while (myToken === taskCancelToken && currentMode === 'guard' && bot && bot._client && bot._client.state === 'play') {
+    const p = bot.players[username]
+    if (p && p.entity && p.entity.position) {
+      lastKnownOwnerPos = p.entity.position.clone()
+      const dist = bot.entity.position.distanceTo(lastKnownOwnerPos)
+      // Si no está peleando con un enemigo, sigue de cerca al jugador protegido
+      if (currentEnemyId === null && dist > 3.5 && dist < 80) {
+        bot.pathfinder.setMovements(safeMovements)
+        bot.pathfinder.setGoal(new GoalFollow(p.entity, 2.5), true)
+      }
+      // Ilumina el camino detrás del jugador si está oscuro
+      if (autoTorchEnabled) {
+        await survival.tryAutoPlaceTorch().catch(() => {})
+      }
+    } else if (lastKnownOwnerPos && currentEnemyId === null) {
+      // Si el jugador desapareció (posible muerte), revisa si hay ítems tirados en su última posición y los rescata
+      const distLast = bot.entity.position.distanceTo(lastKnownOwnerPos)
+      if (distLast <= 35) {
+        const dropNearby = Object.values(bot.entities).find((e) =>
+          e && e.name === 'item' && e.position && e.position.distanceTo(lastKnownOwnerPos) <= 6
+        )
+        if (dropNearby) {
+          bot.chat(`¡Rescatando el loot de ${username} antes de que desaparezca!`)
+          console.log(`[Escolta] Rescatando ítems caídos cerca de ${formatCoords(lastKnownOwnerPos)}...`)
+          isLooting = true
+          try {
+            bot.pathfinder.setMovements(safeMovements)
+            await bot.pathfinder.goto(new GoalNear(lastKnownOwnerPos.x, lastKnownOwnerPos.y, lastKnownOwnerPos.z, 2))
+            await sleep(1800)
+          } catch (_) {}
+          lastKnownOwnerPos = null
+        }
+      }
+    }
+    await sleep(700)
+  }
+  if (myToken === taskCancelToken) bodyguardTargetName = null
+}
+
 async function startBaseWorkerMode() {
   stopCurrentTasks('idle')
   activeUserTask = { kind: 'worker', params: {}, label: 'trabajo de base' }
   const myToken = taskCancelToken
-  bot.chat('¡Modo trabajador activado vos! Voy a cosechar, fundir minerales/carne y ordenar cofres...')
-  console.log('[Base] Iniciando ciclo autónomo de mantenimiento de base...')
+  bot.chat('¡Modo trabajador/economía de base activado vos! Cosecho, reproduzco animales, fundo minerales, cocino comida, ordeno cofres y tradeo.')
+  console.log('[Base] Iniciando ciclo autónomo de mantenimiento y economía de base...')
   try {
     // 1. Cosechar/sembrar cultivos maduros cercanos
     await startFarmingTask()
     if (myToken !== taskCancelToken) return
-    // 2. Fundir minerales o comida cruda si hay horno cerca
+    // 2. Reproducir animales cercanos si tiene comida de granja
+    await gathering.breedNearbyAnimals().catch(() => {})
+    if (myToken !== taskCancelToken) return
+    // 3. Fundir minerales o comida cruda si hay horno cerca
     await survival.smeltInNearestFurnace(null)
     if (myToken !== taskCancelToken) return
-    // 3. Guardar excedente del inventario en cofres
+    // 4. Tradear con aldeanos cercanos si hay
+    await inspectAndTradeVillagers().catch(() => {})
+    if (myToken !== taskCancelToken) return
+    // 5. Guardar excedente del inventario en cofres
     await chests.depositInventorySmart(14, false)
     if (myToken !== taskCancelToken) return
     bot.chat('¡Listo vos! Terminé el mantenimiento de la base, vuelvo a modo guardia.')
@@ -1142,7 +1209,8 @@ async function checkAntiStuckWhileMoving() {
         ['cobblestone', 'cobbled_deepslate', 'dirt', 'stone', 'deepslate', 'oak_planks', 'spruce_planks'].includes(i.name)
       )
 
-      if (blockedSides >= 3 && fillItem && underFeet && underFeet.boundingBox === 'block' && (!aboveHead || aboveHead.boundingBox !== 'block')) {
+      const canPillarNow = currentMode !== 'bridge' && blockedSides >= 3 && fillItem && underFeet && underFeet.boundingBox === 'block' && (!aboveHead || aboveHead.boundingBox !== 'block')
+      if (canPillarNow && stuckEscalation === 3) {
         console.log(`[Instinto] Atrapado en hoyo en ${formatCoords(feet)}, saltando y poniendo bloque debajo...`)
         try {
           await bot.equip(fillItem, 'hand')
@@ -1152,7 +1220,9 @@ async function checkAntiStuckWhileMoving() {
           await bot.placeBlock(underFeet, new Vec3(0, 1, 0))
           await sleep(140)
           bot.setControlState('jump', false)
-          stuckEscalation = 0
+          if (Math.floor(bot.entity.position.y) > feet.y) {
+            stuckEscalation = 0
+          }
         } catch (_) {
           try { bot.setControlState('jump', false) } catch (_) {}
         }
@@ -1216,6 +1286,9 @@ function stopCurrentTasks(newMode = 'idle', keepResume = false) {
   if (!keepResume) {
     pendingResumeMine = null
     activeUserTask = null
+    if (typeof builder !== 'undefined' && builder && typeof builder.clearActiveBuild === 'function') {
+      builder.clearActiveBuild()
+    }
   }
   currentMode = newMode
   isLooting = false
@@ -2948,6 +3021,11 @@ async function handleChatMessage(username, rawMessage) {
     startAutonomousPlayMode()
     return
   }
+  if (/(guardaespaldas|escolta|escoltame|cubreme|protegeme)/.test(text)) {
+    const targetUser = fromPanel ? (Object.keys(bot.players).find((n) => n !== bot.username) || username) : username
+    startBodyguardMode(targetUser)
+    return
+  }
   if (/(ponte a trabajar|modo trabajador|cuida la base|mantenimiento|trabaja en la base)/.test(text)) {
     await startBaseWorkerMode()
     return
@@ -3178,7 +3256,7 @@ async function handleChatMessage(username, rawMessage) {
     await builder.replaceBlocksNearby({ fromMaterial, toMaterial, radius: 12 })
     return
   }
-  const buildStructMatch = text.match(/\b(?:construye|hazme|haz|arma|edifica)\s+(?:un |una )?(casa|torre|muro|pared|piso|plataforma|techo|castillo|mansion|piramide|coliseo|arena|templo|catedral|rascacielos|faro|fortaleza|muralla)(?:\s+de\s+([a-z0-9_ ]+))?/)
+  const buildStructMatch = text.match(/\b(?:construye|hazme|haz|arma|edifica|crea)\s+(?:un |una )?(casa|torre|muro|pared|piso|plataforma|techo|castillo|mansion|piramide|coliseo|arena|templo|catedral|rascacielos|faro|fortaleza|muralla)(?:\s+de\s+([a-z0-9_ ]+))?/)
   if (buildStructMatch) {
     const structType = buildStructMatch[1]
     const material = buildStructMatch[2] ? buildStructMatch[2].trim() : 'piedra'
@@ -3759,7 +3837,7 @@ function startBot() {
       }
     }, MAIN_LOOP_MS)
 
-    if (pendingResumeMine || activeUserTask || justDied) {
+    if (pendingResumeMine || activeUserTask || justDied || builder.loadActiveBuild()) {
       setTimeout(() => {
         resumeActiveTaskAfterSpawn(justDied).catch(() => {})
       }, 3500)
@@ -4138,7 +4216,9 @@ startDashboardServer({
       waypoints: waypoints.listWaypoints(),
       chat: serverChatFeed,
       memorySummary: memory.buildMemorySummaryForAI(),
-      learning: learner.getDashboardLearningData(bot)
+      learning: learner.getDashboardLearningData(bot),
+      buildProgress: builder.getBuildProgress(),
+      savedBuild: builder.loadActiveBuild()
     }
   },
   onDropItem: async ({ name }) => {
