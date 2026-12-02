@@ -21,6 +21,7 @@ logs/
 memory.json
 waypoints.json
 active_build.json
+last_build.json
 
 # Sistema operativo / editores
 .DS_Store
