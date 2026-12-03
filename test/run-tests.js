@@ -89,6 +89,57 @@ async function main() {
     assert.strictEqual(res.nextGoal.id, 'iron_gear', 'Next goal should be iron_gear')
   })
 
+  await runTest('3D Voxel Reconciliation detects missing, wrong-material, and extra blocks while preserving utilities', () => {
+    const { computeBuildVolumeDiff } = require('../lib/builder')
+    const plan = []
+    for (let x = 0; x < 3; x++) {
+      for (let z = 0; z < 3; z++) {
+        plan.push({ pos: new Vec3(x, 63, z), kind: 'main' }) // floor
+        plan.push({ pos: new Vec3(x, 66, z), kind: 'main' }) // ceiling
+      }
+    }
+    for (let y = 64; y <= 65; y++) {
+      for (let x = 0; x < 3; x++) {
+        for (let z = 0; z < 3; z++) {
+          const isWall = x === 0 || x === 2 || z === 0 || z === 2
+          if (!isWall) continue
+          if (x === 1 && z === 0) continue // doorway
+          plan.push({ pos: new Vec3(x, y, z), kind: 'main' })
+        }
+      }
+    }
+
+    const world = new Map()
+    const key = (p) => `${p.x},${p.y},${p.z}`
+    for (const step of plan) {
+      world.set(key(step.pos), { name: 'cobblestone', boundingBox: 'block', diggable: true })
+    }
+    // 1 hole + 1 wrong material in blueprint
+    world.set('0,64,0', { name: 'air', boundingBox: 'empty', diggable: false })
+    world.set('2,64,0', { name: 'dirt', boundingBox: 'block', diggable: true })
+    // 1 unwanted extra block in hollow interior
+    world.set('1,64,1', { name: 'dirt', boundingBox: 'block', diggable: true })
+    // Protected/preserved interior utilities must NOT be flagged as extra
+    world.set('1,64,0', { name: 'chest', boundingBox: 'block', diggable: true })
+    world.set('1,65,1', { name: 'torch', boundingBox: 'block', diggable: true })
+
+    const diff = computeBuildVolumeDiff({
+      plan,
+      getBlockAt: (p) => world.get(key(p)) || { name: 'air', boundingBox: 'empty', diggable: false },
+      resolveExpectedNames: () => ['cobblestone'],
+      clearMinY: 64
+    })
+
+    assert.strictEqual(diff.extras.length, 1, `Expected 1 extra block, got ${diff.extras.length}`)
+    assert.strictEqual(diff.extras[0].pos.x, 1)
+    assert.strictEqual(diff.extras[0].pos.y, 64)
+    assert.strictEqual(diff.extras[0].pos.z, 1)
+    assert.strictEqual(diff.missing.length, 2, `Expected 2 missing blocks, got ${diff.missing.length}`)
+    assert.strictEqual(diff.holes, 1, `Expected 1 hole, got ${diff.holes}`)
+    assert.strictEqual(diff.wrongMaterial, 1, `Expected 1 wrongMaterial, got ${diff.wrongMaterial}`)
+    assert.strictEqual(diff.correct, plan.length - 2, 'Expected correct count to match plan minus 2')
+  })
+
   console.log(`\nResults: ${passed} passed, ${failed} failed.`)
   if (failed > 0) process.exit(1)
 }

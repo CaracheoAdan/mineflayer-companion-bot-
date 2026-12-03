@@ -5,6 +5,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
+    "app": "node launcher/server.js",
     "test": "node test/run-tests.js"
   },
   "dependencies": {

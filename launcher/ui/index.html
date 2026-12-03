@@ -1,0 +1,1215 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <title>Bot Companion</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121824;
+      --surface-2: #182030;
+      --border: #222d40;
+      --border-strong: #2f3e57;
+      --text: #eef2f7;
+      --muted: #8b98ad;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --cyan: #22d3ee;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--danger); transition: all .2s; }
+    .dot.on { background: var(--ok); box-shadow: 0 0 10px rgba(34, 197, 94, 0.7); }
+    .nav-pills { display: flex; gap: 6px; background: var(--bg); padding: 4px; border-radius: 10px; border: 1px solid var(--border); }
+    .pill-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 0;
+      border-radius: 7px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all .15s;
+    }
+    .pill-btn.active { background: var(--accent); color: #fff; }
+    .pill-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    main {
+      flex: 1;
+      width: 100%;
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 24px 16px;
+      display: flex;
+      flex-direction: column;
+    }
+    .view { display: none; flex-direction: column; gap: 16px; }
+    .view.active { display: flex; }
+    .center-card {
+      width: 100%;
+      max-width: 540px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .card-header h2 { margin: 0; font-size: 18px; font-weight: 700; }
+    .subtext { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    label { font-size: 12px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+    label a { color: var(--cyan); text-decoration: none; font-weight: 500; }
+    input, select {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 14px;
+      width: 100%;
+      outline: none;
+      transition: border-color .15s;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .input-row { display: flex; gap: 8px; }
+    details {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      user-select: none;
+    }
+    .adv-body { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .switch-row span { font-size: 13px; font-weight: 500; }
+    .switch-row small { display: block; font-size: 11px; color: var(--muted); }
+    .switch-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+    button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 9px;
+      padding: 10px 16px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background .15s;
+    }
+    button:hover { background: #202b3f; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger { background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    button.danger:hover { background: rgba(239, 68, 68, 0.25); }
+    button.small { padding: 6px 11px; font-size: 12px; border-radius: 7px; }
+    .btn-block { width: 100%; padding: 12px; font-size: 14.5px; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .alert {
+      padding: 10px 12px;
+      border-radius: 9px;
+      font-size: 12.5px;
+      display: none;
+    }
+    .alert.err { background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .alert.info { background: rgba(59, 130, 246, 0.12); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd; }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.4); background: rgba(34, 197, 94, 0.1); }
+    .badge.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); }
+    .lan-footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .lan-footer span { color: var(--cyan); font-family: var(--mono); }
+    .ip-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ip-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .ip-val { font-family: var(--mono); font-size: 13px; color: var(--cyan); font-weight: 600; word-break: break-all; }
+
+    /* VISTA CONTROL (ALL-IN-ONE) */
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 14px;
+    }
+    .stats-group { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; font-size: 13px; font-weight: 600; }
+    .stat-chip { display: flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 12.5px; }
+    .order-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .chips-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .chip {
+      background: var(--bg);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); color: #fff; }
+    .subtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .subtab-btn {
+      background: transparent;
+      border: 0;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .subtab-btn.active { background: var(--surface-2); color: var(--text); }
+    .subpane { display: none; flex-direction: column; gap: 12px; }
+    .subpane.active { display: flex; }
+    .panel-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .progress-bar { height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; background: var(--ok); transition: width .25s; }
+    .feed-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #cbd5e1;
+      height: 250px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .map-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    canvas#miniMap {
+      width: 100%;
+      max-width: 440px;
+      aspect-ratio: 1 / 1;
+      background: #070a0f;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+    }
+    .inv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 8px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .inv-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .inv-head { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; }
+    .inv-count { font-family: var(--mono); color: var(--cyan); }
+    .toast {
+      position: fixed;
+      bottom: 74px;
+      right: 16px;
+      background: #1e293b;
+      border: 1px solid var(--accent);
+      color: #fff;
+      padding: 9px 14px;
+      border-radius: 9px;
+      font-size: 12.5px;
+      display: none;
+      z-index: 99;
+    }
+    .pin-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(11, 15, 23, 0.94);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 16px;
+    }
+    @media (max-width: 768px) {
+      main { padding: 12px 10px 76px; }
+      .center-card { padding: 16px; }
+      .row-2 { grid-template-columns: 1fr; }
+      .nav-pills {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        border-radius: 0;
+        border-left: 0;
+        border-right: 0;
+        border-bottom: 0;
+        padding: 8px;
+        z-index: 50;
+        justify-content: space-around;
+      }
+      .pill-btn { flex: 1; text-align: center; padding: 10px 6px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div id="botDot" class="dot"></div>
+      <span>Bot Companion</span>
+    </div>
+    <nav class="nav-pills">
+      <button id="tabBtnServer" class="pill-btn active" onclick="switchTab('server', this)">Conectar</button>
+      <button id="tabBtnWorld" class="pill-btn" onclick="switchTab('world', this)">Crear Mundo</button>
+      <button id="tabBtnPanel" class="pill-btn" onclick="switchTab('panel', this)" disabled title="Conecta el bot primero">Control</button>
+    </nav>
+    <span id="topStatusBadge" class="badge">Desconectado</span>
+  </header>
+
+  <main>
+    <!-- 1. CONECTAR (MINIMALISTA) -->
+    <section id="view-server" class="view active">
+      <div class="center-card">
+        <div class="card-header">
+          <div>
+            <h2>Conectar a tu servidor</h2>
+            <p class="subtext">Llena solo estos datos y entra en un clic.</p>
+          </div>
+          <span id="botPidBadge" class="badge">Listo</span>
+        </div>
+
+        <div id="configError" class="alert err"></div>
+        <div id="connectBanner" class="alert info"></div>
+
+        <div class="field">
+          <label>Servidor (IP o IP:Puerto)</label>
+          <input id="cfgHost" placeholder="ej. mi-server.aternos.me o 127.0.0.1:25565" />
+        </div>
+
+        <div class="field">
+          <label>Nombre del Bot</label>
+          <input id="cfgUsername" placeholder="Gemini" />
+        </div>
+
+        <div class="field">
+          <label>
+            <span>Clave de IA Gemini (opcional)</span>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Obtener gratis</a>
+          </label>
+          <div class="input-row">
+            <input id="cfgApiKey" type="password" placeholder="Pega tu clave AIzaSy..." />
+            <button type="button" class="small" onclick="toggleKeyVis()">Ver</button>
+          </div>
+        </div>
+
+        <details>
+          <summary>Opciones avanzadas</summary>
+          <div class="adv-body">
+            <div class="row-2">
+              <div class="field">
+                <label>Puerto (si no lo pusiste arriba)</label>
+                <input id="cfgPort" type="number" placeholder="25565" />
+              </div>
+              <div class="field">
+                <label>Versión Minecraft</label>
+                <select id="cfgVersion">
+                  <option value="auto">Automática</option>
+                  <option value="1.21.11">1.21.11</option>
+                  <option value="1.21.4">1.21.4</option>
+                  <option value="1.21.1">1.21.1</option>
+                  <option value="1.20.4">1.20.4</option>
+                </select>
+              </div>
+            </div>
+            <div class="row-2">
+              <div class="field">
+                <label>Cuenta</label>
+                <select id="cfgAuth">
+                  <option value="offline">No-Premium</option>
+                  <option value="microsoft">Premium (Microsoft)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>PIN para celular (opcional)</label>
+                <input id="cfgPin" type="password" placeholder="Sin PIN" />
+              </div>
+            </div>
+            <div class="field">
+              <label>Jugadores permitidos (opcional)</label>
+              <input id="cfgAllowed" placeholder="Vacío = todos" />
+            </div>
+            <div class="switch-row">
+              <div>
+                <span>Permitir /tp</span>
+                <small>Construye más rápido y va contigo al instante</small>
+              </div>
+              <input id="cfgAllowTp" type="checkbox" checked />
+            </div>
+            <div class="switch-row">
+              <div>
+                <span>Usar ViaProxy local (25568)</span>
+                <small>Solo si usas ViaProxy para versiones nuevas/Bedrock</small>
+              </div>
+              <input id="cfgViaProxy" type="checkbox" />
+            </div>
+          </div>
+        </details>
+
+        <div class="btn-row">
+          <button id="btnConnect" type="button" class="primary btn-block" onclick="startBot()">Conectar Bot</button>
+          <button id="btnStopMain" type="button" class="danger btn-block" onclick="stopBot()" style="display:none;">Detener Bot</button>
+        </div>
+      </div>
+
+      <div class="lan-footer" onclick="copyText(lanUrlValue)">
+        Abrir desde tu celular (mismo Wi-Fi): <span id="lanUrlSpan">cargando...</span>
+      </div>
+    </section>
+
+    <!-- 2. CREAR MUNDO (MINIMALISTA) -->
+    <section id="view-world" class="view">
+      <div class="center-card">
+        <div class="card-header">
+          <div>
+            <h2>Crear mundo propio</h2>
+            <p class="subtext">Abre un servidor PaperMC 1.21.4, conecta al bot y genera tu IP.</p>
+          </div>
+          <span id="worldPhase" class="badge">Listo</span>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label>Nombre del Mundo</label>
+            <input id="worldName" placeholder="MiMundoBot" />
+          </div>
+          <div class="field">
+            <label>Modo</label>
+            <select id="worldMode">
+              <option value="survival">Supervivencia</option>
+              <option value="creative">Creativo</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <span>Dar permisos /tp al bot</span>
+            <small>Recomendado para mega-construcciones</small>
+          </div>
+          <input id="worldAllowTp" type="checkbox" checked />
+        </div>
+
+        <div class="btn-row">
+          <button id="btnCreateWorld" type="button" class="primary btn-block" onclick="createWorld()">Crear Mundo y Obtener IP</button>
+          <button id="btnStopWorld" type="button" class="danger btn-block" onclick="stopWorld()" style="display:none;">Detener Mundo</button>
+        </div>
+
+        <div class="ip-card">
+          <div class="ip-row">
+            <div>
+              <div style="font-size:11px;color:var(--muted);">IP Pública (Playit.gg)</div>
+              <div id="worldPubIp" class="ip-val">Pendiente...</div>
+            </div>
+            <button class="small primary" onclick="copyText(document.getElementById('worldPubIp').textContent)">Copiar IP</button>
+          </div>
+          <div class="ip-row">
+            <div>
+              <div style="font-size:11px;color:var(--muted);">IP Local / Wi-Fi</div>
+              <div id="worldLanIp" class="ip-val">127.0.0.1:25565</div>
+            </div>
+            <button class="small" onclick="copyText(document.getElementById('worldLanIp').textContent)">Copiar</button>
+          </div>
+          <div id="claimRow" class="ip-row" style="display:none;">
+            <div>
+              <div style="font-size:11px;color:var(--warn);">1ra vez: Vincula tu túnel gratis</div>
+              <a id="claimLink" href="#" target="_blank" rel="noreferrer" style="color:var(--cyan);font-size:12px;"></a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. CONTROL NATIVO ALL-IN-ONE (SIN IFRAME) -->
+    <section id="view-panel" class="view">
+      <div class="status-strip">
+        <div class="stats-group">
+          <span class="stat-chip" id="hudName">Gemini</span>
+          <span class="stat-chip" id="hudHp">HP -/20</span>
+          <span class="stat-chip" id="hudFood">Comida -/20</span>
+          <span class="stat-chip" id="hudPos">X:- Y:- Z:-</span>
+          <span class="badge ok" id="hudMode">guard</span>
+        </div>
+        <div class="btn-row">
+          <button class="small" onclick="switchTab('server', document.getElementById('tabBtnServer'))">Config</button>
+          <button class="small danger" onclick="stopBot()">Detener</button>
+        </div>
+      </div>
+
+      <div class="order-box">
+        <div class="input-row">
+          <input id="orderInput" placeholder="Dile qué hacer... (ej. ven, construye un castillo, mina diamantes)" onkeydown="if(event.key==='Enter') sendOrderInput()" />
+          <button class="primary" onclick="sendOrderInput()">Enviar</button>
+        </div>
+        <div class="chips-row">
+          <button class="chip" onclick="sendBotCmd('ven')">Ven conmigo</button>
+          <button class="chip" onclick="sendBotCmd('ve a casa')">Ir a casa</button>
+          <button class="chip" onclick="sendBotCmd('construye un castillo de piedra')">Castillo</button>
+          <button class="chip" onclick="sendBotCmd('mina 32 diamantes')">Minar diamantes</button>
+          <button class="chip" onclick="sendBotCmd('sala de cofres')">Ordenar cofres</button>
+          <button class="chip" onclick="sendBotCmd('verifica la obra')">Verificar obra</button>
+          <button class="chip" onclick="sendBotCmd('para')">Parar</button>
+        </div>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab-btn active" onclick="switchSubTab('resumen', this)">Resumen</button>
+        <button class="subtab-btn" onclick="switchSubTab('mapa', this)">Mapa</button>
+        <button class="subtab-btn" onclick="switchSubTab('inventario', this)">Inventario</button>
+        <button class="subtab-btn" onclick="switchSubTab('registro', this)">Registro</button>
+      </div>
+
+      <!-- SUBTAB 1: RESUMEN -->
+      <div id="sub-resumen" class="subpane active">
+        <div id="buildCard" class="panel-card" style="display:none;">
+          <div class="card-header">
+            <strong id="buildTitle">Construcción activa</strong>
+            <span id="buildPct" class="badge ok">0%</span>
+          </div>
+          <div class="progress-bar"><div id="buildFill" class="progress-fill" style="width:0%"></div></div>
+          <div id="buildPhase" class="subtext">-</div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header"><strong>Construcciones Rápidas</strong></div>
+          <div class="chips-row">
+            <button class="chip" onclick="sendBotCmd('construye una casa de piedra')">Casa (2 pisos)</button>
+            <button class="chip" onclick="sendBotCmd('construye un castillo de piedra')">Castillo (29x29)</button>
+            <button class="chip" onclick="sendBotCmd('construye una ciudadela de piedra')">Ciudadela (11k)</button>
+            <button class="chip" onclick="sendBotCmd('construye una gran piramide de piedra')">Gran Pirámide</button>
+            <button class="chip" onclick="sendBotCmd('construye una catedral gotica de piedra')">Catedral Gótica</button>
+            <button class="chip" onclick="sendBotCmd('decora la casa')">Decorar Casa</button>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="card-header"><strong>Actividad reciente</strong></div>
+          <div id="recentFeed" class="feed-box">Esperando actividad...</div>
+        </div>
+      </div>
+
+      <!-- SUBTAB 2: MAPA -->
+      <div id="sub-mapa" class="subpane">
+        <div class="panel-card map-wrap">
+          <div style="width:100%;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <span id="mapCoords" class="badge">X: - · Y: - · Z: -</span>
+            <div class="btn-row">
+              <button class="small" onclick="zoomMap(-2)">-</button>
+              <button class="small" onclick="zoomMap(0)">Restablecer</button>
+              <button class="small" onclick="zoomMap(2)">+</button>
+            </div>
+          </div>
+          <canvas id="miniMap" width="480" height="480"></canvas>
+          <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:12px;font-size:12px;color:var(--muted);">
+            <span><b style="color:#22c55e;">●</b> Bot</span>
+            <span><b style="color:#3b82f6;">●</b> Jugadores</span>
+            <span><b style="color:#ef4444;">●</b> Mobs hostiles</span>
+            <span><b style="color:#f59e0b;">■</b> Cofres</span>
+            <span><b style="color:#a855f7;">◆</b> Lugares</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- SUBTAB 3: INVENTARIO -->
+      <div id="sub-inventario" class="subpane">
+        <div class="panel-card">
+          <div class="input-row">
+            <input id="invSearch" placeholder="Buscar en inventario..." oninput="renderInventory()" />
+            <button class="small" onclick="sendBotCmd('guarda todo lo de tu inventario en los cofres')">Guardar en cofres</button>
+          </div>
+          <div id="invGrid" class="inv-grid"></div>
+        </div>
+      </div>
+
+      <!-- SUBTAB 4: REGISTRO -->
+      <div id="sub-registro" class="subpane">
+        <div class="panel-card">
+          <div id="fullLogs" class="feed-box" style="height:360px;">-</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="pinOverlay" class="pin-overlay">
+    <div class="center-card" style="max-width:340px;">
+      <div class="card-header"><h2>PIN requerido</h2></div>
+      <input id="pinInput" type="password" placeholder="Ingresa el PIN" />
+      <button class="primary btn-block" onclick="submitPin()">Entrar</button>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let lanUrlValue = window.location.origin
+    let savedPin = localStorage.getItem('mc_launcher_pin') || ''
+    let wasPanelUnlocked = false
+    let justStartedBot = false
+    let lastFullState = null
+    let mapTilePx = 10
+
+    function zoomMap(delta) {
+      mapTilePx = delta === 0 ? 10 : Math.max(6, Math.min(18, mapTilePx + delta))
+      if (lastFullState) drawMiniMap(lastFullState)
+    }
+
+    const ITEM_NAMES_ES = {
+      diamond_pickaxe: 'Pico de diamante',
+      iron_pickaxe: 'Pico de hierro',
+      stone_pickaxe: 'Pico de piedra',
+      wooden_pickaxe: 'Pico de madera',
+      netherite_pickaxe: 'Pico de netherita',
+      diamond_sword: 'Espada de diamante',
+      iron_sword: 'Espada de hierro',
+      stone_sword: 'Espada de piedra',
+      netherite_sword: 'Espada de netherita',
+      diamond_axe: 'Hacha de diamante',
+      iron_axe: 'Hacha de hierro',
+      stone_axe: 'Hacha de piedra',
+      diamond_shovel: 'Pala de diamante',
+      iron_shovel: 'Pala de hierro',
+      diamond_hoe: 'Azada de diamante',
+      iron_hoe: 'Azada de hierro',
+      shield: 'Escudo',
+      water_bucket: 'Cubo con agua',
+      bucket: 'Cubo vacío',
+      lava_bucket: 'Cubo con lava',
+      torch: 'Antorcha',
+      cobblestone: 'Piedra labrada',
+      stone: 'Piedra',
+      cobbled_deepslate: 'Pizarra labrada',
+      deepslate: 'Pizarra profunda',
+      dirt: 'Tierra',
+      grass_block: 'Bloque de pasto',
+      cooked_beef: 'Filete cocinado',
+      cooked_porkchop: 'Chuleta cocinada',
+      cooked_chicken: 'Pollo cocinado',
+      bread: 'Pan',
+      apple: 'Manzana',
+      golden_apple: 'Manzana dorada',
+      chest: 'Cofre',
+      crafting_table: 'Mesa de crafteo',
+      furnace: 'Horno',
+      iron_ingot: 'Lingote de hierro',
+      raw_iron: 'Hierro crudo',
+      gold_ingot: 'Lingote de oro',
+      diamond: 'Diamante',
+      coal: 'Carbón',
+      charcoal: 'Carbón vegetal',
+      stick: 'Palo',
+      arrow: 'Flecha',
+      bow: 'Arco',
+      oak_planks: 'Tablones de roble',
+      spruce_planks: 'Tablones de abeto',
+      birch_planks: 'Tablones de abedul',
+      oak_log: 'Tronco de roble',
+      spruce_log: 'Tronco de abeto',
+      birch_log: 'Tronco de abedul',
+      cherry_log: 'Tronco de cerezo',
+      cherry_sapling: 'Brote de cerezo',
+      wheat_seeds: 'Semillas de trigo',
+      wheat: 'Trigo',
+      pink_petals: 'Pétalos rosas',
+      totem_of_undying: 'Tótem de inmortalidad'
+    }
+
+    function formatItemName(rawName) {
+      const key = String(rawName || '').trim()
+      if (!key) return ''
+      if (ITEM_NAMES_ES[key]) return ITEM_NAMES_ES[key]
+      return key
+        .replace(/_/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById('toast')
+      el.textContent = msg
+      el.style.display = 'block'
+      clearTimeout(el._t)
+      el._t = setTimeout(() => { el.style.display = 'none' }, 2400)
+    }
+
+    function copyText(txt) {
+      if (!txt || txt === '-' || txt === 'Pendiente...') return showToast('Aún no está disponible')
+      navigator.clipboard?.writeText(txt).then(() => showToast('Copiado: ' + txt)).catch(() => showToast(txt))
+    }
+
+    function showAlert(id, msg) {
+      const el = document.getElementById(id)
+      if (!el) return
+      el.style.display = msg ? 'block' : 'none'
+      el.textContent = msg || ''
+    }
+
+    async function api(path, opts = {}) {
+      const headers = { ...(opts.headers || {}) }
+      if (savedPin) headers['x-launcher-pin'] = savedPin
+      if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json'
+      const res = await fetch(path, { ...opts, headers })
+      if (res.status === 401) {
+        document.getElementById('pinOverlay').style.display = 'flex'
+        throw new Error('PIN requerido')
+      }
+      return res.json()
+    }
+
+    function submitPin() {
+      savedPin = document.getElementById('pinInput').value.trim()
+      localStorage.setItem('mc_launcher_pin', savedPin)
+      document.getElementById('pinOverlay').style.display = 'none'
+      init()
+    }
+
+    function switchTab(id, btn) {
+      if (id === 'panel' && document.getElementById('tabBtnPanel').disabled) {
+        return showToast('Conecta el bot primero')
+      }
+      document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'))
+      document.querySelectorAll('.pill-btn').forEach((b) => b.classList.remove('active'))
+      document.getElementById('view-' + id).classList.add('active')
+      if (btn) btn.classList.add('active')
+    }
+
+    function switchSubTab(id, btn) {
+      document.querySelectorAll('.subpane').forEach((p) => p.classList.remove('active'))
+      document.querySelectorAll('.subtab-btn').forEach((b) => b.classList.remove('active'))
+      document.getElementById('sub-' + id).classList.add('active')
+      if (btn) btn.classList.add('active')
+      if (id === 'mapa' && lastFullState) drawMiniMap(lastFullState)
+    }
+
+    function toggleKeyVis() {
+      const el = document.getElementById('cfgApiKey')
+      el.type = el.type === 'password' ? 'text' : 'password'
+    }
+
+    function validateConfig() {
+      const rawHost = document.getElementById('cfgHost').value.trim()
+      const username = document.getElementById('cfgUsername').value.trim()
+      if (!rawHost) return 'Escribe la IP del servidor.'
+      if (!username) return 'Escribe un nombre para el bot.'
+      return ''
+    }
+
+    function gatherConfigPayload() {
+      return {
+        host: document.getElementById('cfgHost').value.trim(),
+        port: Number(document.getElementById('cfgPort').value) || 25565,
+        username: document.getElementById('cfgUsername').value.trim() || 'Gemini',
+        version: document.getElementById('cfgVersion').value,
+        auth: document.getElementById('cfgAuth').value,
+        allowedPlayers: document.getElementById('cfgAllowed').value.trim(),
+        geminiApiKey: document.getElementById('cfgApiKey').value.trim(),
+        accessPin: document.getElementById('cfgPin').value.trim(),
+        allowTp: document.getElementById('cfgAllowTp').checked,
+        useViaProxy: document.getElementById('cfgViaProxy').checked,
+        worldName: document.getElementById('worldName').value.trim() || 'MiMundoBot',
+        worldGamemode: document.getElementById('worldMode').value
+      }
+    }
+
+    async function loadConfig() {
+      const cfg = await api('/api/config')
+      const showPort = cfg.port && Number(cfg.port) !== 25565
+      document.getElementById('cfgHost').value = showPort ? `${cfg.host}:${cfg.port}` : (cfg.host || '127.0.0.1')
+      document.getElementById('cfgPort').value = cfg.port || 25565
+      document.getElementById('cfgUsername').value = cfg.username || 'Gemini'
+      document.getElementById('cfgVersion').value = cfg.version || 'auto'
+      document.getElementById('cfgAuth').value = cfg.auth || 'offline'
+      document.getElementById('cfgAllowed').value = cfg.allowedPlayers || ''
+      document.getElementById('cfgApiKey').placeholder = cfg.hasApiKey ? 'Guardada (deja vacío para conservar)' : 'Pega tu clave AIzaSy...'
+      document.getElementById('cfgPin').placeholder = cfg.hasPin ? 'PIN activo' : 'Sin PIN'
+      document.getElementById('cfgAllowTp').checked = cfg.allowTp !== false
+      document.getElementById('cfgViaProxy').checked = Boolean(cfg.useViaProxy)
+      document.getElementById('worldName').value = cfg.worldName || 'MiMundoBot'
+      document.getElementById('worldMode').value = cfg.worldGamemode || 'survival'
+      document.getElementById('worldAllowTp').checked = cfg.allowTp !== false
+      lanUrlValue = cfg.lanUrl || window.location.origin
+      document.getElementById('lanUrlSpan').textContent = lanUrlValue
+    }
+
+    async function startBot() {
+      const err = validateConfig()
+      if (err) return showAlert('configError', err)
+      showAlert('configError', '')
+      showAlert('connectBanner', 'Conectando bot... Al entrar al mundo se abrirá la pantalla de Control.')
+      justStartedBot = true
+      await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
+      await api('/api/bot/start', { method: 'POST', body: JSON.stringify({}) })
+      refreshAll()
+    }
+
+    async function stopBot() {
+      justStartedBot = false
+      showAlert('connectBanner', '')
+      await api('/api/bot/stop', { method: 'POST', body: JSON.stringify({}) })
+      showToast('Bot detenido')
+      refreshAll()
+    }
+
+    async function createWorld() {
+      showAlert('configError', '')
+      showAlert('connectBanner', 'Preparando PaperMC y conectando bot...')
+      justStartedBot = true
+      await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
+      await api('/api/world/create', {
+        method: 'POST',
+        body: JSON.stringify({
+          worldName: document.getElementById('worldName').value.trim() || 'MiMundoBot',
+          worldGamemode: document.getElementById('worldMode').value,
+          worldDifficulty: 'normal',
+          allowTp: document.getElementById('worldAllowTp').checked
+        })
+      })
+      showToast('Creando mundo...')
+      refreshAll()
+    }
+
+    async function stopWorld() {
+      await api('/api/world/stop', { method: 'POST', body: JSON.stringify({}) })
+      showToast('Mundo detenido')
+      refreshAll()
+    }
+
+    async function sendBotCmd(cmd) {
+      if (!cmd) return
+      try {
+        const res = await api('/api/bot-command', { method: 'POST', body: JSON.stringify({ command: cmd }) })
+        if (res && !res.error) showToast('Orden enviada: ' + cmd)
+        else showToast(res?.error || 'Bot no conectado')
+      } catch (_) {
+        showToast('Error enviando orden')
+      }
+    }
+
+    function sendOrderInput() {
+      const inp = document.getElementById('orderInput')
+      const cmd = inp.value.trim()
+      if (!cmd) return
+      inp.value = ''
+      sendBotCmd(cmd)
+    }
+
+    async function invAction(action, slot, name) {
+      try {
+        await api('/api/bot-inv', { method: 'POST', body: JSON.stringify({ action, slot, name }) })
+        showToast(action === 'equip' ? 'Equipando ' + name : 'Soltando ' + name)
+      } catch (_) {}
+    }
+
+    function renderInventory() {
+      const grid = document.getElementById('invGrid')
+      const items = (lastFullState && Array.isArray(lastFullState.inventory)) ? lastFullState.inventory : []
+      const q = (document.getElementById('invSearch').value || '').toLowerCase().trim()
+      const filtered = q
+        ? items.filter((i) => {
+            const raw = String(i.name || '').toLowerCase()
+            const nice = formatItemName(i.name).toLowerCase()
+            return raw.includes(q) || nice.includes(q)
+          })
+        : items
+      if (!filtered.length) {
+        grid.innerHTML = '<div class="subtext">Sin ítems que mostrar.</div>'
+        return
+      }
+      grid.innerHTML = filtered.map((it) => `
+        <div class="inv-item">
+          <div class="inv-head">
+            <span>${formatItemName(it.name)}</span>
+            <span class="inv-count">x${it.count}</span>
+          </div>
+          <div class="btn-row">
+            <button class="small" onclick="invAction('equip', ${it.slot ?? 'null'}, '${it.name}')">Equipar</button>
+            <button class="small danger" onclick="invAction('drop', ${it.slot ?? 'null'}, '${it.name}')">Soltar</button>
+          </div>
+        </div>
+      `).join('')
+    }
+
+    function drawMiniMap(d) {
+      const canvas = document.getElementById('miniMap')
+      if (!canvas) return
+      const ctx = canvas.getContext('2d')
+      const W = canvas.width
+      const H = canvas.height
+      const cx = W / 2
+      const cy = H / 2
+      const tilePx = mapTilePx
+      ctx.imageSmoothingEnabled = false
+      ctx.fillStyle = '#070a0f'
+      ctx.fillRect(0, 0, W, H)
+
+      const radar = d.radar || {}
+      const pos = d.pos
+      const coordsBadge = document.getElementById('mapCoords')
+      if (coordsBadge) {
+        coordsBadge.textContent = pos
+          ? `X: ${Math.round(pos.x)} · Y: ${Math.round(pos.y)} · Z: ${Math.round(pos.z)} (${d.dimension || 'overworld'})`
+          : 'Sin posición'
+      }
+
+      // 1. Terreno con sombreado de altura marcado
+      for (const t of (radar.tiles || [])) {
+        const [dx, dz, color, elev] = t
+        const px = Math.floor(cx + dx * tilePx - tilePx / 2)
+        const py = Math.floor(cy + dz * tilePx - tilePx / 2)
+        const sz = Math.ceil(tilePx)
+        if (px + sz < 0 || py + sz < 0 || px > W || py > H) continue
+        ctx.fillStyle = color
+        ctx.fillRect(px, py, sz, sz)
+        if (elev > 0) {
+          ctx.fillStyle = 'rgba(255,255,255,0.14)'
+          ctx.fillRect(px, py, sz, sz)
+        } else if (elev < 0) {
+          ctx.fillStyle = 'rgba(0,0,0,0.28)'
+          ctx.fillRect(px, py, sz, sz)
+        }
+      }
+
+      // 2. Anillos de distancia (8m, 16m, 24m)
+      ctx.strokeStyle = 'rgba(255,255,255,0.09)'
+      ctx.lineWidth = 1
+      for (const r of [8, 16, 24]) {
+        ctx.beginPath()
+        ctx.arc(cx, cy, r * tilePx, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+
+      // 3. Trayectoria reciente
+      if (Array.isArray(radar.trail) && radar.trail.length > 1) {
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        radar.trail.forEach((pt, idx) => {
+          const x = cx + pt.dx * tilePx
+          const y = cy + pt.dz * tilePx
+          if (idx === 0) ctx.moveTo(x, y)
+          else ctx.lineTo(x, y)
+        })
+        ctx.stroke()
+      }
+
+      // 4. Lava y cofres con borde oscuro para distinguirlos al instante
+      for (const lv of (radar.lava || [])) {
+        const x = cx + lv.dx * tilePx, y = cy + lv.dz * tilePx
+        ctx.fillStyle = '#f97316'
+        ctx.fillRect(x - 3, y - 3, 6, 6)
+      }
+      for (const c of (radar.chests || [])) {
+        const x = cx + c.dx * tilePx, y = cy + c.dz * tilePx
+        ctx.fillStyle = '#f59e0b'
+        ctx.strokeStyle = '#090c10'
+        ctx.lineWidth = 1.5
+        ctx.fillRect(x - 4, y - 4, 8, 8)
+        ctx.strokeRect(x - 4, y - 4, 8, 8)
+      }
+
+      // 5. Lugares guardados (waypoints)
+      for (const [wpName, wp] of Object.entries(d.waypoints || {})) {
+        const dx = wp.x - (radar.originX || (pos ? pos.x : 0))
+        const dz = wp.z - (radar.originZ || (pos ? pos.z : 0))
+        if (Math.abs(dx) > 48 || Math.abs(dz) > 48) continue
+        const x = cx + dx * tilePx, y = cy + dz * tilePx
+        ctx.fillStyle = '#a855f7'
+        ctx.beginPath()
+        ctx.moveTo(x, y - 6); ctx.lineTo(x + 5, y); ctx.lineTo(x, y + 6); ctx.lineTo(x - 5, y)
+        ctx.closePath()
+        ctx.fill()
+        ctx.fillStyle = '#f3e8ff'
+        ctx.font = 'bold 11px sans-serif'
+        ctx.fillText(wpName, x + 7, y + 4)
+      }
+
+      // 6. Entidades (mobs hostiles, pasivos, ítems)
+      for (const e of (d.entities || [])) {
+        const x = cx + e.dx * tilePx, y = cy + e.dz * tilePx
+        ctx.fillStyle = e.kind === 'hostile' ? '#ef4444' : e.kind === 'item' ? '#67e8f9' : '#4ade80'
+        ctx.strokeStyle = '#090c10'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.arc(x, y, e.kind === 'item' ? 2.5 : 4, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+      }
+
+      // 7. Jugadores con etiqueta legible
+      for (const p of (d.players || [])) {
+        if (!p.visible) continue
+        const px = cx + p.dx * tilePx
+        const py = cy + p.dz * tilePx
+        ctx.fillStyle = '#3b82f6'
+        ctx.strokeStyle = '#ffffff'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.arc(px, py, 6, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+        const label = p.name || 'Jugador'
+        ctx.font = 'bold 11px sans-serif'
+        const tw = ctx.measureText(label).width + 8
+        ctx.fillStyle = 'rgba(9,12,16,0.82)'
+        ctx.fillRect(px + 8, py - 8, tw, 16)
+        ctx.fillStyle = '#fff'
+        ctx.fillText(label, px + 12, py + 4)
+      }
+
+      // 8. Flecha direccional del Bot en el centro
+      const yaw = typeof d.yaw === 'number' ? d.yaw : 0
+      ctx.save()
+      ctx.translate(cx, cy)
+      ctx.rotate(-yaw)
+      ctx.fillStyle = '#22c55e'
+      ctx.strokeStyle = '#ffffff'
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(0, -10)
+      ctx.lineTo(7, 7)
+      ctx.lineTo(0, 3)
+      ctx.lineTo(-7, 7)
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
+      ctx.restore()
+
+      // 9. Brújula N / S / E / O
+      ctx.fillStyle = 'rgba(255,255,255,0.65)'
+      ctx.font = 'bold 12px monospace'
+      ctx.textAlign = 'center'
+      ctx.fillText('N', cx, 16)
+      ctx.fillText('S', cx, H - 8)
+      ctx.textAlign = 'left'
+      ctx.fillText('O', 8, cy + 4)
+      ctx.textAlign = 'right'
+      ctx.fillText('E', W - 8, cy + 4)
+      ctx.textAlign = 'left'
+    }
+
+    async function refreshAll() {
+      try {
+        const st = await api('/api/status')
+        const dot = document.getElementById('botDot')
+        const topBadge = document.getElementById('topStatusBadge')
+        const pidBadge = document.getElementById('botPidBadge')
+        const tabPanel = document.getElementById('tabBtnPanel')
+        const btnConnect = document.getElementById('btnConnect')
+        const btnStopMain = document.getElementById('btnStopMain')
+        const live = st.bot.live || { reachable: false }
+        const ready = Boolean(st.bot.running && live.reachable)
+
+        if (st.bot.running) {
+          dot.classList.add('on')
+          topBadge.className = ready ? 'badge ok' : 'badge warn'
+          topBadge.textContent = ready ? 'Conectado' : 'Iniciando...'
+          pidBadge.textContent = 'Activo'
+          btnConnect.style.display = 'none'
+          btnStopMain.style.display = 'block'
+        } else {
+          dot.classList.remove('on')
+          topBadge.className = 'badge'
+          topBadge.textContent = 'Desconectado'
+          pidBadge.textContent = 'Listo'
+          btnConnect.style.display = 'block'
+          btnStopMain.style.display = 'none'
+          showAlert('connectBanner', '')
+          if (st.bot.lastError) showAlert('configError', 'Error: ' + st.bot.lastError)
+        }
+
+        // Mundo UI
+        const wPhase = document.getElementById('worldPhase')
+        wPhase.className = st.world.running ? 'badge warn' : 'badge'
+        wPhase.textContent = st.world.phase || 'Listo'
+        document.getElementById('btnCreateWorld').style.display = st.world.running ? 'none' : 'block'
+        document.getElementById('btnStopWorld').style.display = st.world.running ? 'block' : 'none'
+        document.getElementById('worldLanIp').textContent = st.world.lanAddress || (st.lanIp + ':25565')
+        document.getElementById('worldPubIp').textContent = st.world.publicIp || (st.world.running ? 'Generando túnel...' : 'Pendiente...')
+        const claimRow = document.getElementById('claimRow')
+        const claimLink = document.getElementById('claimLink')
+        if (st.world.playitClaimUrl) {
+          claimRow.style.display = 'flex'
+          claimLink.href = st.world.playitClaimUrl
+          claimLink.textContent = st.world.playitClaimUrl
+        } else {
+          claimRow.style.display = 'none'
+        }
+
+        if (ready) {
+          tabPanel.disabled = false
+          if (justStartedBot && !wasPanelUnlocked) {
+            wasPanelUnlocked = true
+            justStartedBot = false
+            showAlert('connectBanner', '')
+            switchTab('panel', tabPanel)
+            showToast('Bot listo')
+          } else {
+            wasPanelUnlocked = true
+          }
+
+          // Carga estado completo para Control nativo
+          const full = await api('/api/bot-full-state')
+          if (full && full.reachable) {
+            lastFullState = full
+            document.getElementById('hudName').textContent = full.username || 'Bot'
+            document.getElementById('hudHp').textContent = 'HP ' + (full.health != null ? Math.round(full.health) : '-') + '/20'
+            document.getElementById('hudFood').textContent = 'Comida ' + (full.food != null ? Math.round(full.food) : '-') + '/20'
+            const p = full.pos
+            document.getElementById('hudPos').textContent = p ? `X:${Math.round(p.x)} Y:${Math.round(p.y)} Z:${Math.round(p.z)}` : 'En línea'
+            document.getElementById('hudMode').textContent = full.mode || 'guard'
+
+            const bp = full.buildProgress || {}
+            const bCard = document.getElementById('buildCard')
+            if (bp.active) {
+              bCard.style.display = 'flex'
+              document.getElementById('buildTitle').textContent = `${bp.type || 'Obra'} (${bp.block || ''})`
+              document.getElementById('buildPct').textContent = `${bp.pct || 0}% (${bp.placed || 0}/${bp.total || 0})`
+              document.getElementById('buildFill').style.width = `${bp.pct || 0}%`
+              document.getElementById('buildPhase').textContent = bp.phase || ''
+            } else {
+              bCard.style.display = 'none'
+            }
+
+            const logs = (full.logs || []).map((l) => `[${l.ts}] ${l.text}`)
+            const recentEl = document.getElementById('recentFeed')
+            const recentTxt = logs.slice(-20).join('\n') || 'Sin actividad reciente.'
+            if (recentEl.textContent !== recentTxt) {
+              recentEl.textContent = recentTxt
+              recentEl.scrollTop = recentEl.scrollHeight
+            }
+            const fullEl = document.getElementById('fullLogs')
+            const fullTxt = logs.join('\n') || '-'
+            if (fullEl.textContent !== fullTxt) {
+              fullEl.textContent = fullTxt
+              fullEl.scrollTop = fullEl.scrollHeight
+            }
+            if (document.getElementById('sub-mapa').classList.contains('active')) {
+              drawMiniMap(full)
+            }
+            if (document.getElementById('sub-inventario').classList.contains('active')) {
+              renderInventory()
+            }
+          }
+        } else {
+          tabPanel.disabled = true
+          if (!st.bot.running && wasPanelUnlocked) {
+            wasPanelUnlocked = false
+            if (document.getElementById('view-panel').classList.contains('active')) {
+              switchTab('server', document.getElementById('tabBtnServer'))
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    async function init() {
+      try {
+        await loadConfig()
+        await refreshAll()
+      } catch (_) {}
+    }
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {})
+    }
+    init()
+    setInterval(refreshAll, 1500)
+  </script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "name": "Minecraft Bot Companion",
+  "short_name": "Bot Companion",
+  "description": "Configura tu bot de Minecraft, crea mundos con IP y controla todo desde PC o celular.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090c10",
+  "theme_color": "#090c10",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "128x128",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
