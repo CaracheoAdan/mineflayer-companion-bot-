@@ -320,6 +320,132 @@
       z-index: 100;
       padding: 16px;
     }
+    .setup-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(7, 10, 16, 0.92);
+      backdrop-filter: blur(8px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 95;
+      padding: 16px;
+      overflow-y: auto;
+    }
+    .setup-card {
+      width: 100%;
+      max-width: 620px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .setup-hero {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .setup-logo {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #1d4ed8, #0891b2);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 22px;
+      font-weight: 800;
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .setup-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .setup-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid var(--border);
+    }
+    .setup-item .meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .setup-item .title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .setup-item .desc {
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .setup-pill {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .setup-pill.ok { background: rgba(34, 197, 94, 0.14); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .setup-pill.pending { background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .setup-perm {
+      background: rgba(59, 130, 246, 0.08);
+      border: 1px solid rgba(59, 130, 246, 0.28);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      color: #cbd5e1;
+      line-height: 1.45;
+    }
+    .setup-progress-wrap {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .setup-bar-bg {
+      width: 100%;
+      height: 10px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .setup-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #3b82f6, #22d3ee, #22c55e);
+      transition: width 0.25s ease;
+    }
+    .setup-log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      max-height: 110px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #94a3b8;
+    }
+    .top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
     @media (max-width: 768px) {
       main { padding: 12px 10px 76px; }
       .center-card { padding: 16px; }
@@ -352,8 +478,60 @@
       <button id="tabBtnWorld" class="pill-btn" onclick="switchTab('world', this)">Crear Mundo</button>
       <button id="tabBtnPanel" class="pill-btn" onclick="switchTab('panel', this)" disabled title="Conecta el bot primero">Control</button>
     </nav>
-    <span id="topStatusBadge" class="badge">Desconectado</span>
+    <div class="top-right">
+      <button id="btnSetupTop" type="button" class="small" onclick="openSetupWizard(true)" title="Verificar e instalar requisitos del sistema">Sistema</button>
+      <span id="topStatusBadge" class="badge">Desconectado</span>
+    </div>
   </header>
+
+  <!-- ASISTENTE DE BIENVENIDA E INSTALACIÓN -->
+  <div id="setupOverlay" class="setup-overlay">
+    <div class="setup-card">
+      <div class="setup-hero">
+        <div class="setup-logo">MC</div>
+        <div>
+          <h2 style="margin:0;font-size:18px;">Bienvenido a Minecraft Bot Companion</h2>
+          <p class="subtext" style="margin:3px 0 0;">Verificamos que tu equipo tenga todo lo necesario para operar al 100%.</p>
+        </div>
+      </div>
+
+      <div id="setupError" class="alert err"></div>
+
+      <div id="setupList" class="setup-list">
+        <div class="setup-item"><div class="meta"><span class="title">Analizando sistema...</span></div></div>
+      </div>
+
+      <div id="setupPermBox" class="setup-perm" style="display:none;">
+        <strong>Permiso de instalación:</strong> Faltan componentes para crear mundos locales. Con tu autorización los descargaremos automáticamente en tu carpeta de usuario (<span id="setupDataDir" style="font-family:monospace;"></span>) sin modificar Windows ni pedir permisos de administrador.
+      </div>
+
+      <div id="setupKeyBox" class="field" style="display:none;margin:0;">
+        <label>
+          <span>Clave de IA Gemini <strong style="color:var(--danger);">* (obligatoria)</strong></span>
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Obtener gratis</a>
+        </label>
+        <div class="input-row">
+          <input id="setupApiKey" type="password" placeholder="Pega tu clave AIzaSy..." />
+          <button type="button" class="small" onclick="toggleKeyVis('setupApiKey')">Ver</button>
+        </div>
+      </div>
+
+      <div id="setupProgressWrap" class="setup-progress-wrap">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span id="setupPhaseText" style="color:#e2e8f0;font-weight:600;">Preparando instalación...</span>
+          <span id="setupPctText" style="color:var(--cyan);font-family:monospace;">0%</span>
+        </div>
+        <div class="setup-bar-bg"><div id="setupBarFill" class="setup-bar-fill"></div></div>
+        <div id="setupLog" class="setup-log"></div>
+      </div>
+
+      <div class="btn-row" style="margin-top:4px;">
+        <button id="btnSetupInstall" type="button" class="primary btn-block" onclick="authorizeSetupInstall()" style="display:none;">Autorizar e Instalar Todo</button>
+        <button id="btnSetupFinish" type="button" class="primary btn-block" onclick="finishSetupWizard()" style="display:none;">Guardar y Empezar</button>
+        <button id="btnSetupSkip" type="button" class="btn-block" onclick="closeSetupWizard()">Cerrar</button>
+      </div>
+    </div>
+  </div>
 
   <main>
     <!-- 1. CONECTAR (MINIMALISTA) -->
@@ -382,12 +560,12 @@
 
         <div class="field">
           <label>
-            <span>Clave de IA Gemini (opcional)</span>
+            <span>Clave de IA Gemini <strong style="color:var(--danger);">* (obligatoria)</strong></span>
             <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Obtener gratis</a>
           </label>
           <div class="input-row">
-            <input id="cfgApiKey" type="password" placeholder="Pega tu clave AIzaSy..." />
-            <button type="button" class="small" onclick="toggleKeyVis()">Ver</button>
+            <input id="cfgApiKey" type="password" placeholder="Pega tu clave AIzaSy..." oninput="syncApiKeyInputs('cfgApiKey')" />
+            <button type="button" class="small" onclick="toggleKeyVis('cfgApiKey')">Ver</button>
           </div>
         </div>
 
@@ -461,10 +639,12 @@
         <div class="card-header">
           <div>
             <h2>Crear mundo propio</h2>
-            <p class="subtext">Abre un servidor PaperMC 1.21.4, conecta al bot y genera tu IP.</p>
+            <p class="subtext">Abre un servidor PaperMC, conecta al bot y genera tu IP pública automática.</p>
           </div>
           <span id="worldPhase" class="badge">Listo</span>
         </div>
+
+        <div id="worldError" class="alert err"></div>
 
         <div class="row-2">
           <div class="field">
@@ -472,11 +652,33 @@
             <input id="worldName" placeholder="MiMundoBot" />
           </div>
           <div class="field">
-            <label>Modo</label>
-            <select id="worldMode">
-              <option value="survival">Supervivencia</option>
-              <option value="creative">Creativo</option>
+            <label>Versión Minecraft</label>
+            <select id="worldVersion">
+              <option value="1.21.11">1.21.11 (Última)</option>
+              <option value="1.21.10">1.21.10</option>
+              <option value="1.21.8">1.21.8</option>
+              <option value="1.21.4">1.21.4</option>
+              <option value="1.21.1">1.21.1</option>
             </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Modo de Juego</label>
+          <select id="worldMode">
+            <option value="survival">Supervivencia</option>
+            <option value="creative">Creativo</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label>
+            <span>Clave de IA Gemini <strong style="color:var(--danger);">* (obligatoria)</strong></span>
+            <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Obtener gratis</a>
+          </label>
+          <div class="input-row">
+            <input id="worldApiKey" type="password" placeholder="Pega tu clave AIzaSy..." oninput="syncApiKeyInputs('worldApiKey')" />
+            <button type="button" class="small" onclick="toggleKeyVis('worldApiKey')">Ver</button>
           </div>
         </div>
 
@@ -496,7 +698,7 @@
         <div class="ip-card">
           <div class="ip-row">
             <div>
-              <div style="font-size:11px;color:var(--muted);">IP Pública (Playit.gg)</div>
+              <div style="font-size:11px;color:var(--muted);">IP Pública Automática (sin cuenta)</div>
               <div id="worldPubIp" class="ip-val">Pendiente...</div>
             </div>
             <button class="small primary" onclick="copyText(document.getElementById('worldPubIp').textContent)">Copiar IP</button>
@@ -777,16 +979,34 @@
       if (id === 'mapa' && lastFullState) drawMiniMap(lastFullState)
     }
 
-    function toggleKeyVis() {
-      const el = document.getElementById('cfgApiKey')
+    let hasSavedApiKey = false
+
+    function syncApiKeyInputs(sourceId) {
+      const val = document.getElementById(sourceId).value
+      const otherId = sourceId === 'cfgApiKey' ? 'worldApiKey' : 'cfgApiKey'
+      const other = document.getElementById(otherId)
+      if (other && other.value !== val) other.value = val
+    }
+
+    function toggleKeyVis(id = 'cfgApiKey') {
+      const el = document.getElementById(id)
+      if (!el) return
       el.type = el.type === 'password' ? 'text' : 'password'
+    }
+
+    function getEffectiveApiKeyInput() {
+      const a = document.getElementById('cfgApiKey')?.value.trim() || ''
+      const b = document.getElementById('worldApiKey')?.value.trim() || ''
+      return a || b
     }
 
     function validateConfig() {
       const rawHost = document.getElementById('cfgHost').value.trim()
       const username = document.getElementById('cfgUsername').value.trim()
+      const apiKey = getEffectiveApiKeyInput()
       if (!rawHost) return 'Escribe la IP del servidor.'
       if (!username) return 'Escribe un nombre para el bot.'
+      if (!apiKey && !hasSavedApiKey) return 'La Clave de IA Gemini es obligatoria para que el bot entienda lenguaje natural.'
       return ''
     }
 
@@ -798,17 +1018,19 @@
         version: document.getElementById('cfgVersion').value,
         auth: document.getElementById('cfgAuth').value,
         allowedPlayers: document.getElementById('cfgAllowed').value.trim(),
-        geminiApiKey: document.getElementById('cfgApiKey').value.trim(),
+        geminiApiKey: getEffectiveApiKeyInput(),
         accessPin: document.getElementById('cfgPin').value.trim(),
         allowTp: document.getElementById('cfgAllowTp').checked,
         useViaProxy: document.getElementById('cfgViaProxy').checked,
         worldName: document.getElementById('worldName').value.trim() || 'MiMundoBot',
-        worldGamemode: document.getElementById('worldMode').value
+        worldGamemode: document.getElementById('worldMode').value,
+        worldVersion: document.getElementById('worldVersion')?.value || '1.21.11'
       }
     }
 
     async function loadConfig() {
       const cfg = await api('/api/config')
+      hasSavedApiKey = Boolean(cfg.hasApiKey)
       const showPort = cfg.port && Number(cfg.port) !== 25565
       document.getElementById('cfgHost').value = showPort ? `${cfg.host}:${cfg.port}` : (cfg.host || '127.0.0.1')
       document.getElementById('cfgPort').value = cfg.port || 25565
@@ -816,12 +1038,16 @@
       document.getElementById('cfgVersion').value = cfg.version || 'auto'
       document.getElementById('cfgAuth').value = cfg.auth || 'offline'
       document.getElementById('cfgAllowed').value = cfg.allowedPlayers || ''
-      document.getElementById('cfgApiKey').placeholder = cfg.hasApiKey ? 'Guardada (deja vacío para conservar)' : 'Pega tu clave AIzaSy...'
+      const keyPlaceholder = cfg.hasApiKey ? 'Guardada (deja vacío para conservar)' : 'Obligatoria: pega tu clave AIzaSy...'
+      document.getElementById('cfgApiKey').placeholder = keyPlaceholder
+      const wKey = document.getElementById('worldApiKey')
+      if (wKey) wKey.placeholder = keyPlaceholder
       document.getElementById('cfgPin').placeholder = cfg.hasPin ? 'PIN activo' : 'Sin PIN'
       document.getElementById('cfgAllowTp').checked = cfg.allowTp !== false
       document.getElementById('cfgViaProxy').checked = Boolean(cfg.useViaProxy)
       document.getElementById('worldName').value = cfg.worldName || 'MiMundoBot'
       document.getElementById('worldMode').value = cfg.worldGamemode || 'survival'
+      if (document.getElementById('worldVersion')) document.getElementById('worldVersion').value = cfg.worldVersion || '1.21.11'
       document.getElementById('worldAllowTp').checked = cfg.allowTp !== false
       lanUrlValue = cfg.lanUrl || window.location.origin
       document.getElementById('lanUrlSpan').textContent = lanUrlValue
@@ -833,8 +1059,14 @@
       showAlert('configError', '')
       showAlert('connectBanner', 'Conectando bot... Al entrar al mundo se abrirá la pantalla de Control.')
       justStartedBot = true
-      await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
-      await api('/api/bot/start', { method: 'POST', body: JSON.stringify({}) })
+      const saved = await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
+      if (saved && saved.hasApiKey) hasSavedApiKey = true
+      const started = await api('/api/bot/start', { method: 'POST', body: JSON.stringify({}) })
+      if (started && started.error) {
+        justStartedBot = false
+        showAlert('connectBanner', '')
+        return showAlert('configError', started.error)
+      }
       refreshAll()
     }
 
@@ -847,19 +1079,32 @@
     }
 
     async function createWorld() {
+      const apiKey = getEffectiveApiKeyInput()
+      if (!apiKey && !hasSavedApiKey) {
+        return showAlert('worldError', 'La Clave de IA Gemini es obligatoria para crear el mundo y usar lenguaje natural con el bot.')
+      }
+      showAlert('worldError', '')
       showAlert('configError', '')
       showAlert('connectBanner', 'Preparando PaperMC y conectando bot...')
       justStartedBot = true
-      await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
-      await api('/api/world/create', {
+      const saved = await api('/api/config', { method: 'POST', body: JSON.stringify(gatherConfigPayload()) })
+      if (saved && saved.hasApiKey) hasSavedApiKey = true
+      const res = await api('/api/world/create', {
         method: 'POST',
         body: JSON.stringify({
           worldName: document.getElementById('worldName').value.trim() || 'MiMundoBot',
           worldGamemode: document.getElementById('worldMode').value,
           worldDifficulty: 'normal',
-          allowTp: document.getElementById('worldAllowTp').checked
+          worldVersion: document.getElementById('worldVersion')?.value || '1.21.11',
+          allowTp: document.getElementById('worldAllowTp').checked,
+          geminiApiKey: apiKey
         })
       })
+      if (res && res.error) {
+        justStartedBot = false
+        showAlert('connectBanner', '')
+        return showAlert('worldError', res.error)
+      }
       showToast('Creando mundo...')
       refreshAll()
     }
@@ -1198,9 +1443,131 @@
       } catch (_) {}
     }
 
+    let setupPollTimer = null
+    let setupWizardDismissed = false
+
+    async function refreshSetupStatus(autoOpenIfNeeded = false) {
+      try {
+        const st = await api('/api/setup/status')
+        if (!st || !Array.isArray(st.components)) return st
+
+        const btnTop = document.getElementById('btnSetupTop')
+        if (btnTop) {
+          btnTop.textContent = st.allReady ? 'Sistema ✓' : 'Sistema !'
+          btnTop.style.borderColor = st.allReady ? 'rgba(34,197,94,0.45)' : 'rgba(245,158,11,0.55)'
+          btnTop.style.color = st.allReady ? '#4ade80' : '#fbbf24'
+        }
+
+        const dirEl = document.getElementById('setupDataDir')
+        if (dirEl && st.dataDir) dirEl.textContent = st.dataDir
+
+        const listEl = document.getElementById('setupList')
+        listEl.innerHTML = st.components.map((c) => `
+          <div class="setup-item">
+            <div class="meta">
+              <span class="title">${c.name} <span style="color:var(--muted);font-weight:400;font-size:11px;">(${c.sizeLabel})</span></span>
+              <span class="desc">${c.description} · ${c.detail}</span>
+            </div>
+            <span class="setup-pill ${c.installed ? 'ok' : 'pending'}">${c.installed ? '✓ Listo' : '○ Falta'}</span>
+          </div>
+        `).join('')
+
+        const permBox = document.getElementById('setupPermBox')
+        const keyBox = document.getElementById('setupKeyBox')
+        const progWrap = document.getElementById('setupProgressWrap')
+        const btnInstall = document.getElementById('btnSetupInstall')
+        const btnFinish = document.getElementById('btnSetupFinish')
+        const btnSkip = document.getElementById('btnSetupSkip')
+
+        permBox.style.display = st.needsDownload && !st.installing ? 'block' : 'none'
+        keyBox.style.display = !st.hasGeminiKey ? 'block' : 'none'
+
+        if (st.error) showAlert('setupError', st.error)
+        else showAlert('setupError', '')
+
+        if (st.installing || (st.progress > 0 && st.logs && st.logs.length > 0)) {
+          progWrap.style.display = 'flex'
+          document.getElementById('setupPhaseText').textContent = st.phase || 'Instalando...'
+          document.getElementById('setupPctText').textContent = `${st.progress || 0}%`
+          document.getElementById('setupBarFill').style.width = `${st.progress || 0}%`
+          const logEl = document.getElementById('setupLog')
+          logEl.textContent = (st.logs || []).join('\n')
+          logEl.scrollTop = logEl.scrollHeight
+        } else {
+          progWrap.style.display = 'none'
+        }
+
+        btnInstall.style.display = st.needsDownload ? 'block' : 'none'
+        btnInstall.disabled = Boolean(st.installing)
+        btnInstall.textContent = st.installing ? 'Instalando componentes...' : 'Autorizar e Instalar Todo'
+
+        btnFinish.style.display = !st.needsDownload ? 'block' : 'none'
+        btnFinish.textContent = st.hasGeminiKey ? '¡Todo listo, empezar!' : 'Guardar clave y empezar'
+        btnSkip.textContent = st.allReady ? 'Cerrar' : 'Omitir por ahora'
+        btnSkip.disabled = Boolean(st.installing)
+
+        if (autoOpenIfNeeded && !setupWizardDismissed && (st.needsDownload || !st.hasGeminiKey)) {
+          document.getElementById('setupOverlay').style.display = 'flex'
+        }
+
+        if (st.installing && !setupPollTimer) {
+          setupPollTimer = setInterval(() => refreshSetupStatus(false), 900)
+        } else if (!st.installing && setupPollTimer) {
+          clearInterval(setupPollTimer)
+          setupPollTimer = null
+        }
+        return st
+      } catch (_) {
+        return null
+      }
+    }
+
+    function openSetupWizard(manual = false) {
+      if (manual) setupWizardDismissed = false
+      document.getElementById('setupOverlay').style.display = 'flex'
+      refreshSetupStatus(false)
+    }
+
+    function closeSetupWizard() {
+      setupWizardDismissed = true
+      document.getElementById('setupOverlay').style.display = 'none'
+    }
+
+    async function authorizeSetupInstall() {
+      showAlert('setupError', '')
+      const setupKey = document.getElementById('setupApiKey')?.value.trim() || ''
+      if (setupKey) {
+        await api('/api/config', { method: 'POST', body: JSON.stringify({ geminiApiKey: setupKey }) })
+        hasSavedApiKey = true
+        await loadConfig()
+      }
+      await api('/api/setup/install', { method: 'POST', body: JSON.stringify({}) })
+      if (!setupPollTimer) {
+        setupPollTimer = setInterval(() => refreshSetupStatus(false), 900)
+      }
+      await refreshSetupStatus(false)
+    }
+
+    async function finishSetupWizard() {
+      const setupKey = document.getElementById('setupApiKey')?.value.trim() || ''
+      if (!hasSavedApiKey && !setupKey) {
+        return showAlert('setupError', 'Ingresa tu Clave de IA Gemini para continuar (es gratis en Google AI Studio).')
+      }
+      showAlert('setupError', '')
+      if (setupKey) {
+        await api('/api/config', { method: 'POST', body: JSON.stringify({ geminiApiKey: setupKey }) })
+        hasSavedApiKey = true
+        await loadConfig()
+      }
+      showToast('Sistema listo para jugar')
+      closeSetupWizard()
+      refreshSetupStatus(false)
+    }
+
     async function init() {
       try {
         await loadConfig()
+        await refreshSetupStatus(true)
         await refreshAll()
       } catch (_) {}
     }

@@ -140,6 +140,33 @@ async function main() {
     assert.strictEqual(diff.correct, plan.length - 2, 'Expected correct count to match plan minus 2')
   })
 
+  await runTest('Tool protection never marks multiple pickaxes, weapons, or armor as depositable/tossable', () => {
+    const { createChestHelpers } = require('../lib/chests')
+    const fakeItems = [
+      { slot: 9, name: 'iron_pickaxe', count: 1 },
+      { slot: 10, name: 'iron_pickaxe', count: 1 },
+      { slot: 11, name: 'diamond_pickaxe', count: 1 },
+      { slot: 12, name: 'stone_pickaxe', count: 1 },
+      { slot: 13, name: 'iron_sword', count: 1 },
+      { slot: 14, name: 'iron_axe', count: 1 },
+      { slot: 15, name: 'shield', count: 1 },
+      { slot: 16, name: 'dirt', count: 64 },
+      { slot: 17, name: 'cobblestone', count: 64 }
+    ]
+    const fakeBot = {
+      inventory: { items: () => fakeItems },
+      registry: { foodsByName: {} }
+    }
+    const chestHelpers = createChestHelpers({
+      getBot: () => fakeBot,
+      PICKAXE_PRIORITY: ['diamond_pickaxe', 'iron_pickaxe', 'stone_pickaxe'],
+      AXE_PRIORITY: ['diamond_axe', 'iron_axe'],
+      WEAPON_PRIORITY: ['diamond_sword', 'iron_sword']
+    })
+    const depositable = chestHelpers.getDepositableInventoryItems().map((i) => i.name)
+    assert.deepStrictEqual(depositable, ['dirt', 'cobblestone'], `Tools leaked into depositable: ${depositable.join(', ')}`)
+  })
+
   console.log(`\nResults: ${passed} passed, ${failed} failed.`)
   if (failed > 0) process.exit(1)
 }

@@ -2,15 +2,61 @@
   "name": "minecraft-bot-elitras",
   "version": "1.0.0",
   "description": "Bot de Minecraft con mineflayer y mineflayer-pathfinder para buscar Elitras en el End",
-  "main": "bot.js",
+  "main": "electron/main.js",
   "scripts": {
     "start": "node bot.js",
     "app": "node launcher/server.js",
+    "desktop": "electron .",
+    "build:exe": "electron-builder --win portable",
     "test": "node test/run-tests.js"
+  },
+  "build": {
+    "appId": "com.minecraftbot.companion",
+    "productName": "Minecraft Bot Companion",
+    "asar": false,
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "launcher/**/*",
+      "lib/**/*",
+      "schematics/**/*",
+      "bot.js",
+      "package.json",
+      "!dist/**/*",
+      "!jars/**/*",
+      "!plugins/**/*",
+      "!logs/**/*",
+      "!viabedrock/**/*",
+      "!test/**/*",
+      "!ViaProxy*.jar",
+      "!*.yml",
+      "!.env",
+      "!active_build.json",
+      "!last_build.json",
+      "!memory.json",
+      "!waypoints.json",
+      "!saves.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
   },
   "dependencies": {
     "mineflayer": "^4.23.0",
     "mineflayer-pathfinder": "^2.4.5",
     "vec3": "^0.1.10"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
   }
 }

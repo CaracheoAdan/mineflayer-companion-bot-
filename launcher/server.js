@@ -27,7 +27,8 @@ const DEFAULT_CONFIG = {
   accessPin: '',
   worldName: 'MiMundoBot',
   worldGamemode: 'survival',
-  worldDifficulty: 'normal'
+  worldDifficulty: 'normal',
+  worldVersion: '1.21.11'
 }
 
 function ensureDirs() {
@@ -106,10 +107,12 @@ function attachLineReader(stream, onLine) {
   })
 }
 
+const HTTP_USER_AGENT = 'MinecraftBotCompanion/1.0.0 (https://github.com/CaracheoAdan/mineflayer-companion-bot-)'
+
 function fetchJson(url, redirects = 5) {
   return new Promise((resolve, reject) => {
     const client = url.startsWith('https') ? https : http
-    const req = client.get(url, { headers: { 'User-Agent': 'MinecraftBotCompanion/1.0' } }, (res) => {
+    const req = client.get(url, { headers: { 'User-Agent': HTTP_USER_AGENT, Accept: 'application/json' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
         res.resume()
         return resolve(fetchJson(res.headers.location, redirects - 1))
@@ -131,7 +134,7 @@ function fetchJson(url, redirects = 5) {
 function downloadFile(url, destPath, onProgress, redirects = 8) {
   return new Promise((resolve, reject) => {
     const client = url.startsWith('https') ? https : http
-    const req = client.get(url, { headers: { 'User-Agent': 'MinecraftBotCompanion/1.0' } }, (res) => {
+    const req = client.get(url, { headers: { 'User-Agent': HTTP_USER_AGENT } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
         res.resume()
         return resolve(downloadFile(res.headers.location, destPath, onProgress, redirects - 1))
@@ -182,6 +185,13 @@ const state = {
     publicIp: '',
     playitClaimUrl: '',
     logs: []
+  },
+  setup: {
+    installing: false,
+    progress: 0,
+    phase: 'listo',
+    error: '',
+    logs: []
   }
 }
 
@@ -189,7 +199,8 @@ function killProcTree(proc) {
   if (!proc || proc.killed) return
   try {
     if (process.platform === 'win32' && proc.pid) {
-      spawn('taskkill', ['/pid', String(proc.pid), '/f', '/t'], { windowsHide: true })
+      const tk = spawn('taskkill', ['/pid', String(proc.pid), '/f', '/t'], { windowsHide: true })
+      tk.on('error', () => {})
     } else {
       proc.kill('SIGTERM')
     }
@@ -219,9 +230,14 @@ async function ensureViaProxyIfRequested(cfg) {
     return
   }
   pushRingLog(state.botLogs, `Iniciando ${jars[0]}...`)
-  const vp = spawn('java', ['-jar', path.join(ROOT_DIR, jars[0])], {
+  const javaBin = findExistingJava21() || 'java'
+  const vp = spawn(javaBin, ['-jar', path.join(ROOT_DIR, jars[0])], {
     cwd: ROOT_DIR,
     windowsHide: true
+  })
+  vp.on('error', (err) => {
+    pushRingLog(state.botLogs, `[ViaProxy] Error iniciando Java: ${err.message}`)
+    if (state.viaProxyProc === vp) state.viaProxyProc = null
   })
   state.viaProxyProc = vp
   attachLineReader(vp.stdout, (l) => pushRingLog(state.botLogs, `[ViaProxy] ${l}`))
@@ -238,10 +254,18 @@ async function ensureViaProxyIfRequested(cfg) {
 async function startBotProcess(overrides = {}) {
   stopBotProcess()
   const cfg = { ...loadConfig(), ...overrides }
+  const effectiveKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
+  if (!effectiveKey) {
+    throw new Error('La Clave de IA Gemini es obligatoria para iniciar el bot.')
+  }
   await ensureViaProxyIfRequested(cfg)
+
+  const isPackaged = Boolean(process.versions && process.versions.electron && !process.defaultApp)
+  const botDataDir = overrides.botDataDir || (isPackaged ? path.join(DATA_DIR, 'bot-data') : '')
 
   const env = {
     ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
     BOT_HOST: String(cfg.host || '127.0.0.1'),
     BOT_PORT: String(cfg.port || 25565),
     BOT_USERNAME: String(cfg.username || 'Gemini'),
@@ -252,6 +276,9 @@ async function startBotProcess(overrides = {}) {
     ALLOWED_PLAYERS: String(cfg.allowedPlayers || ''),
     DASHBOARD_PORT: '3000',
     DASHBOARD_HOST: '0.0.0.0'
+  }
+  if (botDataDir) {
+    env.BOT_DATA_DIR = botDataDir
   }
 
   state.botLastError = ''
@@ -272,6 +299,14 @@ async function startBotProcess(overrides = {}) {
   }
   attachLineReader(child.stdout, (l) => captureBotLine(l, false))
   attachLineReader(child.stderr, (l) => captureBotLine(l, true))
+  child.on('error', (err) => {
+    pushRingLog(state.botLogs, `[ERR] No se pudo iniciar el proceso del bot: ${err.message}`)
+    state.botLastError = err.message
+    if (state.botProc === child) {
+      state.botProc = null
+      state.botStartedAt = null
+    }
+  })
   child.on('exit', (code) => {
     pushRingLog(state.botLogs, `Bot detenido (código ${code ?? 'null'}).`)
     if (code && code !== 0 && !state.botLastError) {
@@ -285,46 +320,343 @@ async function startBotProcess(overrides = {}) {
   return { pid: child.pid }
 }
 
-async function ensurePaperJar() {
-  ensureDirs()
-  const jarPath = path.join(CACHE_DIR, 'paper-1.21.4.jar')
-  if (fs.existsSync(jarPath) && fs.statSync(jarPath).size > 5 * 1024 * 1024) {
-    return jarPath
-  }
-  state.world.phase = 'Consultando última build de PaperMC 1.21.4...'
-  pushRingLog(state.world.logs, state.world.phase)
-  const buildsData = await fetchJson('https://api.papermc.io/v2/projects/paper/versions/1.21.4/builds')
-  const builds = Array.isArray(buildsData.builds) ? buildsData.builds : []
-  if (!builds.length) throw new Error('No se encontraron builds de PaperMC 1.21.4')
-  const latest = builds[builds.length - 1]
-  const fileName = latest.downloads?.application?.name || `paper-1.21.4-${latest.build}.jar`
-  const dlUrl = `https://api.papermc.io/v2/projects/paper/versions/1.21.4/builds/${latest.build}/downloads/${fileName}`
+function findJavaExeInDir(baseDir, maxDepth = 4) {
+  if (!baseDir || maxDepth < 0 || !fs.existsSync(baseDir)) return null
+  try {
+    const direct = path.join(baseDir, 'bin', 'java.exe')
+    if (fs.existsSync(direct)) return direct
+    const entries = fs.readdirSync(baseDir, { withFileTypes: true })
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        const found = findJavaExeInDir(path.join(baseDir, ent.name), maxDepth - 1)
+        if (found) return found
+      }
+    }
+  } catch (_) {}
+  return null
+}
 
+function findExistingJava21() {
+  const jreCacheDir = path.join(CACHE_DIR, 'jre21')
+  const cached = findJavaExeInDir(jreCacheDir, 2)
+  if (cached) return cached
+
+  const candidates = []
+  if (process.env.JAVA_HOME) candidates.push(path.join(process.env.JAVA_HOME, 'bin', 'java.exe'))
+  const localApp = process.env.LOCALAPPDATA || ''
+  const pf = process.env.ProgramFiles || 'C:\\Program Files'
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+
+  const mcDeltaDirs = [
+    path.join(localApp, 'Packages', 'Microsoft.4297127D64EC6_8wekyb3d8bbwe', 'LocalCache', 'Local', 'runtime', 'java-runtime-delta'),
+    path.join(pf86, 'Minecraft Launcher', 'runtime', 'java-runtime-delta')
+  ]
+  for (const d of mcDeltaDirs) {
+    const found = findJavaExeInDir(d, 4)
+    if (found) candidates.push(found)
+  }
+
+  for (const root of [path.join(pf, 'Eclipse Adoptium'), path.join(pf, 'Java'), path.join(pf, 'Temurin')]) {
+    if (!fs.existsSync(root)) continue
+    try {
+      for (const name of fs.readdirSync(root)) {
+        if (/2[1-9]|3\d/.test(name)) {
+          const j = path.join(root, name, 'bin', 'java.exe')
+          if (fs.existsSync(j)) candidates.push(j)
+        }
+      }
+    } catch (_) {}
+  }
+
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c
+  }
+  return null
+}
+
+async function ensureJava21Binary(onProgress = null) {
+  ensureDirs()
+  const existing = findExistingJava21()
+  if (existing) {
+    pushRingLog(state.world.logs, `[Java] Usando Java 21 detectado: ${existing}`)
+    if (onProgress) onProgress(100, 'Java 21 ya instalado')
+    return existing
+  }
+
+  const jreDir = path.join(CACHE_DIR, 'jre21')
+  const zipPath = path.join(CACHE_DIR, 'temurin-jre21-win64.zip')
+  const url = 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse'
   let lastPct = -10
-  state.world.phase = 'Descargando PaperMC 1.21.4 (0%)...'
-  await downloadFile(dlUrl, jarPath, (pct) => {
-    if (pct - lastPct >= 10) {
+  state.world.phase = 'Descargando Java 21 portable (0%)...'
+  pushRingLog(state.world.logs, 'Java 21 no encontrado en el sistema. Descargando Java 21 portable (solo la primera vez)...')
+  if (onProgress) onProgress(2, 'Descargando Java 21 portable (0%)...')
+  await downloadFile(url, zipPath, (pct) => {
+    if (pct - lastPct >= 5) {
       lastPct = pct
-      state.world.phase = `Descargando PaperMC 1.21.4 (${pct}%)...`
+      state.world.phase = `Descargando Java 21 portable (${pct}%)...`
+      if (onProgress) onProgress(Math.round(pct * 0.85), `Descargando Java 21 portable (${pct}%)...`)
     }
   })
-  pushRingLog(state.world.logs, 'PaperMC 1.21.4 descargado y cacheado.')
+
+  state.world.phase = 'Extrayendo Java 21 portable...'
+  if (onProgress) onProgress(90, 'Extrayendo Java 21 portable...')
+  if (!fs.existsSync(jreDir)) fs.mkdirSync(jreDir, { recursive: true })
+  await new Promise((resolve, reject) => {
+    const ps = spawn('powershell.exe', [
+      '-NoProfile', '-Command',
+      `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${jreDir.replace(/'/g, "''")}' -Force`
+    ], { windowsHide: true })
+    ps.on('error', reject)
+    ps.on('exit', (code) => {
+      try { fs.unlinkSync(zipPath) } catch (_) {}
+      if (code === 0) resolve()
+      else reject(new Error(`No se pudo extraer Java 21 (código ${code})`))
+    })
+  })
+
+  const extracted = findJavaExeInDir(jreDir, 2)
+  if (!extracted) throw new Error('Se descargó Java 21 pero no se encontró bin/java.exe.')
+  pushRingLog(state.world.logs, `[Java] Java 21 portable listo: ${extracted}`)
+  if (onProgress) onProgress(100, 'Java 21 portable instalado')
+  return extracted
+}
+
+async function ensurePaperJar(version = '1.21.11', onProgress = null) {
+  ensureDirs()
+  const ver = String(version || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
+  const jarPath = path.join(CACHE_DIR, `paper-${ver}.jar`)
+  if (fs.existsSync(jarPath) && fs.statSync(jarPath).size > 5 * 1024 * 1024) {
+    if (onProgress) onProgress(100, `PaperMC ${ver} ya instalado`)
+    return jarPath
+  }
+  state.world.phase = `Consultando última build de PaperMC ${ver} (API v3)...`
+  pushRingLog(state.world.logs, state.world.phase)
+  if (onProgress) onProgress(5, `Consultando última build de PaperMC ${ver}...`)
+  let dlUrl = ''
+  try {
+    const latest = await fetchJson(`https://fill.papermc.io/v3/projects/paper/versions/${ver}/builds/latest`)
+    dlUrl = latest?.downloads?.['server:default']?.url || ''
+  } catch (_) {}
+  if (!dlUrl) {
+    const buildsList = await fetchJson(`https://fill.papermc.io/v3/projects/paper/versions/${ver}/builds`)
+    const arr = Array.isArray(buildsList) ? buildsList : (Array.isArray(buildsList?.builds) ? buildsList.builds : [])
+    const pick = arr.find((b) => b?.downloads?.['server:default']?.url) || arr[arr.length - 1]
+    dlUrl = pick?.downloads?.['server:default']?.url || ''
+  }
+  if (!dlUrl) throw new Error(`No se encontró URL de descarga de PaperMC ${ver} en API v3`)
+
+  let lastPct = -10
+  state.world.phase = `Descargando PaperMC ${ver} (0%)...`
+  await downloadFile(dlUrl, jarPath, (pct) => {
+    if (pct - lastPct >= 5) {
+      lastPct = pct
+      state.world.phase = `Descargando PaperMC ${ver} (${pct}%)...`
+      if (onProgress) onProgress(pct, `Descargando PaperMC ${ver} (${pct}%)...`)
+    }
+  })
+  pushRingLog(state.world.logs, `PaperMC ${ver} descargado y cacheado.`)
+  if (onProgress) onProgress(100, `PaperMC ${ver} instalado`)
   return jarPath
 }
 
-async function ensurePlayitBinary() {
-  if (process.platform !== 'win32') return null
-  ensureDirs()
-  const binPath = path.join(CACHE_DIR, 'playit-windows-x86_64-signed.exe')
-  if (fs.existsSync(binPath) && fs.statSync(binPath).size > 512 * 1024) {
-    return binPath
+let cachedSshInfo = null
+function checkSshAvailable() {
+  if (cachedSshInfo !== null) return Promise.resolve(cachedSshInfo)
+  return new Promise((resolve) => {
+    let out = ''
+    const p = spawn('ssh', ['-V'], { windowsHide: true })
+    p.stdout.on('data', (d) => { out += d.toString('utf8') })
+    p.stderr.on('data', (d) => { out += d.toString('utf8') })
+    p.on('error', () => {
+      cachedSshInfo = { installed: false, detail: 'OpenSSH no encontrado en Windows' }
+      resolve(cachedSshInfo)
+    })
+    p.on('exit', (code) => {
+      const ver = out.trim().split(/\r?\n/)[0] || ''
+      cachedSshInfo = {
+        installed: code === 0 || /OpenSSH/i.test(ver),
+        detail: ver || 'OpenSSH disponible'
+      }
+      resolve(cachedSshInfo)
+    })
+  })
+}
+
+async function getSetupStatus(cfg) {
+  const worldVer = String(cfg.worldVersion || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
+  const javaPath = findExistingJava21()
+  const paperPath = path.join(CACHE_DIR, `paper-${worldVer}.jar`)
+  const hasPaper = fs.existsSync(paperPath) && fs.statSync(paperPath).size > 5 * 1024 * 1024
+  const sshInfo = await checkSshAvailable()
+  const hasGeminiKey = Boolean(String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim())
+
+  const components = [
+    {
+      id: 'java21',
+      name: 'Motor Java 21 (Temurin JRE)',
+      description: `Necesario para ejecutar mundos locales de Minecraft ${worldVer}`,
+      installed: Boolean(javaPath),
+      autoInstall: true,
+      sizeLabel: '~48 MB',
+      detail: javaPath ? 'Instalado' : 'Se descargará versión portable (no modifica Windows)'
+    },
+    {
+      id: 'papermc',
+      name: `Servidor PaperMC ${worldVer}`,
+      description: 'Motor de servidor optimizado para crear tus propios mundos',
+      installed: hasPaper,
+      autoInstall: true,
+      sizeLabel: '~45 MB',
+      detail: hasPaper ? 'Listo en caché' : 'Descarga oficial desde PaperMC API v3'
+    },
+    {
+      id: 'ssh',
+      name: 'Túnel Público Automático (OpenSSH)',
+      description: 'Genera tu IP pública en 1 clic sin cuentas ni navegador',
+      installed: sshInfo.installed,
+      autoInstall: false,
+      sizeLabel: 'Incluido en Windows',
+      detail: sshInfo.detail
+    },
+    {
+      id: 'geminiKey',
+      name: 'Clave de IA Gemini',
+      description: 'Obligatoria para el procesamiento de lenguaje natural del bot',
+      installed: hasGeminiKey,
+      autoInstall: false,
+      sizeLabel: 'Gratis en Google AI Studio',
+      detail: hasGeminiKey ? 'Configurada' : 'Pendiente de ingresar'
+    }
+  ]
+
+  const needsDownload = components.some((c) => c.autoInstall && !c.installed)
+  const allReady = components.every((c) => c.installed)
+
+  return {
+    allReady,
+    needsDownload,
+    hasGeminiKey,
+    dataDir: DATA_DIR,
+    installing: state.setup.installing,
+    progress: state.setup.progress,
+    phase: state.setup.phase,
+    error: state.setup.error,
+    logs: state.setup.logs.slice(-40),
+    components
   }
-  state.world.phase = 'Descargando túnel Playit.gg...'
-  pushRingLog(state.world.logs, 'Descargando agente Playit.gg (solo la primera vez)...')
-  const url = 'https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-windows-x86_64-signed.exe'
-  await downloadFile(url, binPath)
-  pushRingLog(state.world.logs, 'Agente Playit.gg listo.')
-  return binPath
+}
+
+async function runGuidedSetupInstall() {
+  if (state.setup.installing) return
+  state.setup.installing = true
+  state.setup.progress = 2
+  state.setup.error = ''
+  state.setup.logs = []
+  state.setup.phase = 'Verificando componentes del sistema...'
+  pushRingLog(state.setup.logs, 'Iniciando instalación guiada de componentes...')
+
+  try {
+    const cfgNow = loadConfig()
+    const worldVer = String(cfgNow.worldVersion || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
+    const needJava = !findExistingJava21()
+    const paperPath = path.join(CACHE_DIR, `paper-${worldVer}.jar`)
+    const needPaper = !(fs.existsSync(paperPath) && fs.statSync(paperPath).size > 5 * 1024 * 1024)
+
+    if (needJava) {
+      pushRingLog(state.setup.logs, '[1/2] Descargando e instalando Java 21 portable...')
+      await ensureJava21Binary((pct, label) => {
+        state.setup.phase = label
+        state.setup.progress = needPaper ? Math.round(pct * 0.55) : Math.round(pct)
+      })
+      pushRingLog(state.setup.logs, '[1/2] Java 21 portable instalado correctamente.')
+    } else {
+      pushRingLog(state.setup.logs, '[1/2] Java 21 ya está instalado.')
+      state.setup.progress = 55
+    }
+
+    if (needPaper) {
+      pushRingLog(state.setup.logs, `[2/2] Descargando servidor PaperMC ${worldVer}...`)
+      await ensurePaperJar(worldVer, (pct, label) => {
+        state.setup.phase = label
+        state.setup.progress = needJava ? 55 + Math.round(pct * 0.45) : Math.round(pct)
+      })
+      pushRingLog(state.setup.logs, `[2/2] PaperMC ${worldVer} descargado correctamente.`)
+    } else {
+      pushRingLog(state.setup.logs, `[2/2] PaperMC ${worldVer} ya está listo.`)
+    }
+
+    state.setup.progress = 100
+    state.setup.phase = '¡Todos los componentes quedaron instalados!'
+    pushRingLog(state.setup.logs, '¡Instalación completada al 100%!')
+  } catch (err) {
+    state.setup.error = err.message
+    state.setup.phase = `Error: ${err.message}`
+    pushRingLog(state.setup.logs, `[ERR] ${err.message}`)
+  } finally {
+    state.setup.installing = false
+  }
+}
+
+function startAutoPublicTunnel(localPort = 25565) {
+  ensureDirs()
+  const askPassPath = path.join(CACHE_DIR, 'ssh_empty_pass.cmd')
+  try { fs.writeFileSync(askPassPath, '@echo.\r\n', 'utf8') } catch (_) {}
+
+  pushRingLog(state.world.logs, '[Túnel] Generando IP pública automática (sin cuenta ni navegador)...')
+  const sshProc = spawn('ssh', [
+    '-p', '443',
+    '-T',
+    '-o', 'StrictHostKeyChecking=no',
+    '-o', 'UserKnownHostsFile=NUL',
+    '-o', 'PubkeyAuthentication=no',
+    '-o', 'ServerAliveInterval=30',
+    '-o', 'ServerAliveCountMax=3',
+    '-R', `0:127.0.0.1:${localPort}`,
+    'tcp@free.pinggy.io'
+  ], {
+    cwd: CACHE_DIR,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      SSH_ASKPASS: askPassPath,
+      SSH_ASKPASS_REQUIRE: 'force',
+      DISPLAY: 'none'
+    }
+  })
+  state.playitProc = sshProc
+
+  const parseTunnelLine = (line) => {
+    const clean = String(line || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim()
+    if (!clean) return
+    if (!/Permanently added/i.test(clean)) {
+      pushRingLog(state.world.logs, `[Túnel] ${clean}`)
+    }
+    const tcpMatch = clean.match(/tcp:\/\/([a-z0-9.-]+:\d+)/i)
+    if (tcpMatch) {
+      state.world.publicIp = tcpMatch[1]
+      state.world.playitClaimUrl = ''
+      pushRingLog(state.world.logs, `[Túnel] ¡IP pública lista!: ${tcpMatch[1]}`)
+    }
+  }
+  attachLineReader(sshProc.stdout, parseTunnelLine)
+  attachLineReader(sshProc.stderr, parseTunnelLine)
+  sshProc.on('error', (err) => {
+    pushRingLog(state.world.logs, `[Túnel] Error iniciando túnel SSH: ${err.message}`)
+  })
+  sshProc.on('exit', () => {
+    if (state.playitProc === sshProc) {
+      state.playitProc = null
+      // Si el mundo sigue corriendo (ej. expiró la sesión gratuita de 60 min), renueva el túnel solo
+      if (state.world.running && state.worldProc) {
+        pushRingLog(state.world.logs, '[Túnel] Renovando túnel público automáticamente...')
+        setTimeout(() => {
+          if (state.world.running && state.worldProc && !state.playitProc) {
+            startAutoPublicTunnel(localPort)
+          }
+        }, 3000)
+      }
+    }
+  })
 }
 
 function stopWorldProcess() {
@@ -344,29 +676,6 @@ function stopWorldProcess() {
   state.world.playitClaimUrl = ''
 }
 
-function startPlayitTunnel(binPath) {
-  if (!binPath || !fs.existsSync(binPath)) return
-  const playit = spawn(binPath, [], { cwd: CACHE_DIR, windowsHide: true })
-  state.playitProc = playit
-
-  const parsePlayitLine = (line) => {
-    pushRingLog(state.world.logs, `[Playit] ${line}`)
-    const claimMatch = line.match(/https:\/\/playit\.gg\/claim\/[A-Za-z0-9_-]+/)
-    if (claimMatch) {
-      state.world.playitClaimUrl = claimMatch[0]
-    }
-    const addrMatch = line.match(/([a-z0-9-]+\.(?:joinmc\.link|ply\.gg)(?::\d+)?)/i)
-    if (addrMatch) {
-      state.world.publicIp = addrMatch[1]
-    }
-  }
-  attachLineReader(playit.stdout, parsePlayitLine)
-  attachLineReader(playit.stderr, parsePlayitLine)
-  playit.on('exit', () => {
-    if (state.playitProc === playit) state.playitProc = null
-  })
-}
-
 async function createAndStartWorld(params = {}) {
   if (state.worldProc) stopWorldProcess()
   const cfg = loadConfig()
@@ -374,6 +683,7 @@ async function createAndStartWorld(params = {}) {
   const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'MiMundoBot'
   const gamemode = ['survival', 'creative', 'adventure'].includes(params.worldGamemode) ? params.worldGamemode : (cfg.worldGamemode || 'survival')
   const difficulty = ['peaceful', 'easy', 'normal', 'hard'].includes(params.worldDifficulty) ? params.worldDifficulty : (cfg.worldDifficulty || 'normal')
+  const worldVersion = String(params.worldVersion || cfg.worldVersion || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
   const allowTp = params.allowTp !== undefined ? Boolean(params.allowTp) : Boolean(cfg.allowTp)
   const worldPort = 25565
 
@@ -390,7 +700,8 @@ async function createAndStartWorld(params = {}) {
   const worldDir = path.join(WORLDS_DIR, safeName)
   if (!fs.existsSync(worldDir)) fs.mkdirSync(worldDir, { recursive: true })
 
-  const jarPath = await ensurePaperJar()
+  const javaBin = await ensureJava21Binary()
+  const jarPath = await ensurePaperJar(worldVersion)
   fs.writeFileSync(path.join(worldDir, 'eula.txt'), 'eula=true\n', 'utf8')
   const props = [
     `level-name=${safeName}`,
@@ -408,9 +719,17 @@ async function createAndStartWorld(params = {}) {
   state.world.phase = 'Iniciando servidor PaperMC...'
   pushRingLog(state.world.logs, `Arrancando servidor en ${worldDir}...`)
 
-  const mcProc = spawn('java', ['-Xms1G', '-Xmx2G', '-jar', jarPath, '--nogui'], {
+  const mcProc = spawn(javaBin, ['-Xms1G', '-Xmx2G', '-jar', jarPath, '--nogui'], {
     cwd: worldDir,
     windowsHide: true
+  })
+  mcProc.on('error', (err) => {
+    pushRingLog(state.world.logs, `[ERR] Error iniciando Java/PaperMC: ${err.message}`)
+    if (state.worldProc === mcProc) {
+      state.worldProc = null
+      state.world.running = false
+      state.world.phase = `Error: ${err.message}`
+    }
   })
   state.worldProc = mcProc
   let botAutoLaunched = false
@@ -426,10 +745,11 @@ async function createAndStartWorld(params = {}) {
       startBotProcess({
         host: '127.0.0.1',
         port: worldPort,
-        version: '1.21.4',
+        version: worldVersion,
         auth: 'offline',
         useViaProxy: false,
-        allowTp
+        allowTp,
+        botDataDir: path.join(worldDir, 'bot-data')
       }).catch((err) => pushRingLog(state.world.logs, `[ERR] No pude conectar al bot: ${err.message}`))
     }
   }
@@ -445,10 +765,9 @@ async function createAndStartWorld(params = {}) {
   })
 
   try {
-    const playitBin = await ensurePlayitBinary()
-    if (playitBin) startPlayitTunnel(playitBin)
+    startAutoPublicTunnel(worldPort)
   } catch (err) {
-    pushRingLog(state.world.logs, `[Playit] Aviso: ${err.message}`)
+    pushRingLog(state.world.logs, `[Túnel] Aviso: ${err.message}`)
   }
 }
 
@@ -623,6 +942,16 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 401, { error: 'PIN incorrecto o requerido' })
   }
 
+  if (req.method === 'GET' && pathname === '/api/setup/status') {
+    const setupInfo = await getSetupStatus(cfg)
+    return sendJson(res, 200, setupInfo)
+  }
+
+  if (req.method === 'POST' && pathname === '/api/setup/install') {
+    runGuidedSetupInstall().catch(() => {})
+    return sendJson(res, 200, { ok: true })
+  }
+
   if (req.method === 'GET' && pathname === '/api/config') {
     const lanIp = getLanIp()
     return sendJson(res, 200, {
@@ -661,7 +990,8 @@ const server = http.createServer(async (req, res) => {
         allowedPlayers: body.allowedPlayers !== undefined ? String(body.allowedPlayers).trim() : cfg.allowedPlayers,
         worldName: body.worldName !== undefined ? String(body.worldName).trim() || 'MiMundoBot' : cfg.worldName,
         worldGamemode: body.worldGamemode !== undefined ? String(body.worldGamemode) : cfg.worldGamemode,
-        worldDifficulty: body.worldDifficulty !== undefined ? String(body.worldDifficulty) : cfg.worldDifficulty
+        worldDifficulty: body.worldDifficulty !== undefined ? String(body.worldDifficulty) : cfg.worldDifficulty,
+        worldVersion: body.worldVersion !== undefined ? String(body.worldVersion).trim() || '1.21.11' : (cfg.worldVersion || '1.21.11')
       }
       if (body.clearApiKey) next.geminiApiKey = ''
       else if (body.geminiApiKey && String(body.geminiApiKey).trim()) next.geminiApiKey = String(body.geminiApiKey).trim()
@@ -742,6 +1072,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/bot/start') {
     try {
       const body = await readJsonBody(req)
+      const currentCfg = loadConfig()
+      const apiKey = String(body.geminiApiKey || currentCfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
+      if (!apiKey) {
+        return sendJson(res, 400, { error: 'La Clave de IA Gemini es obligatoria para iniciar el bot.' })
+      }
       const resStart = await startBotProcess(body)
       return sendJson(res, 200, { ok: true, ...resStart })
     } catch (err) {
@@ -757,6 +1092,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && pathname === '/api/world/create') {
     try {
       const body = await readJsonBody(req)
+      const currentCfg = loadConfig()
+      const apiKey = String(body.geminiApiKey || currentCfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
+      if (!apiKey) {
+        return sendJson(res, 400, { error: 'La Clave de IA Gemini es obligatoria para crear el mundo y usar lenguaje natural.' })
+      }
+      if (body.geminiApiKey && String(body.geminiApiKey).trim()) {
+        saveConfig({ ...currentCfg, geminiApiKey: String(body.geminiApiKey).trim() })
+      }
       createAndStartWorld(body).catch((err) => {
         state.world.phase = `Error: ${err.message}`
         state.world.running = false
@@ -782,17 +1125,45 @@ function cleanupAll() {
   if (state.viaProxyProc) killProcTree(state.viaProxyProc)
 }
 
-process.on('SIGINT', () => {
-  cleanupAll()
-  process.exit(0)
-})
-process.on('SIGTERM', () => {
-  cleanupAll()
-  process.exit(0)
-})
+function startLauncherServer(preferredPort = PORT) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      if (err && err.code === 'EADDRINUSE' && preferredPort !== 0) {
+        server.removeListener('error', onError)
+        return resolve(startLauncherServer(0))
+      }
+      reject(err)
+    }
+    server.once('error', onError)
+    server.listen(preferredPort, '0.0.0.0', () => {
+      server.removeListener('error', onError)
+      const addr = server.address()
+      const actualPort = typeof addr === 'object' && addr ? addr.port : preferredPort
+      const lanIp = getLanIp()
+      console.log(`[Launcher] Panel de configuración disponible en http://127.0.0.1:${actualPort}`)
+      console.log(`[Launcher] Acceso móvil (mismo Wi-Fi): http://${lanIp}:${actualPort}`)
+      resolve({ server, port: actualPort, url: `http://127.0.0.1:${actualPort}` })
+    })
+  })
+}
 
-server.listen(PORT, '0.0.0.0', () => {
-  const lanIp = getLanIp()
-  console.log(`[Launcher] Panel de configuración disponible en http://127.0.0.1:${PORT}`)
-  console.log(`[Launcher] Acceso móvil (mismo Wi-Fi): http://${lanIp}:${PORT}`)
-})
+if (require.main === module) {
+  process.on('SIGINT', () => {
+    cleanupAll()
+    process.exit(0)
+  })
+  process.on('SIGTERM', () => {
+    cleanupAll()
+    process.exit(0)
+  })
+  startLauncherServer(PORT).catch((err) => {
+    console.error('[Launcher] Error iniciando servidor:', err.message)
+    process.exit(1)
+  })
+}
+
+module.exports = {
+  startLauncherServer,
+  cleanupAll,
+  PORT
+}

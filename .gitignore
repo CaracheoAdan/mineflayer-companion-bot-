@@ -3,8 +3,9 @@
 .env.*
 !.env.example
 
-# Dependencias de Node.js
+# Dependencias de Node.js y builds de escritorio
 node_modules/
+dist/
 
 # Binarios, plugins y configuraciones locales de ViaProxy
 ViaProxy*.jar
