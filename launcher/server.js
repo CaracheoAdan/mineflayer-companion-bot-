@@ -320,10 +320,13 @@ async function startBotProcess(overrides = {}) {
   return { pid: child.pid }
 }
 
+const IS_WIN = process.platform === 'win32'
+const JAVA_BIN_NAME = IS_WIN ? 'java.exe' : 'java'
+
 function findJavaExeInDir(baseDir, maxDepth = 4) {
   if (!baseDir || maxDepth < 0 || !fs.existsSync(baseDir)) return null
   try {
-    const direct = path.join(baseDir, 'bin', 'java.exe')
+    const direct = path.join(baseDir, 'bin', JAVA_BIN_NAME)
     if (fs.existsSync(direct)) return direct
     const entries = fs.readdirSync(baseDir, { withFileTypes: true })
     for (const ent of entries) {
@@ -338,34 +341,51 @@ function findJavaExeInDir(baseDir, maxDepth = 4) {
 
 function findExistingJava21() {
   const jreCacheDir = path.join(CACHE_DIR, 'jre21')
-  const cached = findJavaExeInDir(jreCacheDir, 2)
+  const cached = findJavaExeInDir(jreCacheDir, 3)
   if (cached) return cached
 
   const candidates = []
-  if (process.env.JAVA_HOME) candidates.push(path.join(process.env.JAVA_HOME, 'bin', 'java.exe'))
-  const localApp = process.env.LOCALAPPDATA || ''
-  const pf = process.env.ProgramFiles || 'C:\\Program Files'
-  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
+  if (process.env.JAVA_HOME) candidates.push(path.join(process.env.JAVA_HOME, 'bin', JAVA_BIN_NAME))
 
-  const mcDeltaDirs = [
-    path.join(localApp, 'Packages', 'Microsoft.4297127D64EC6_8wekyb3d8bbwe', 'LocalCache', 'Local', 'runtime', 'java-runtime-delta'),
-    path.join(pf86, 'Minecraft Launcher', 'runtime', 'java-runtime-delta')
-  ]
-  for (const d of mcDeltaDirs) {
-    const found = findJavaExeInDir(d, 4)
-    if (found) candidates.push(found)
-  }
+  if (IS_WIN) {
+    const localApp = process.env.LOCALAPPDATA || ''
+    const pf = process.env.ProgramFiles || 'C:\\Program Files'
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)'
 
-  for (const root of [path.join(pf, 'Eclipse Adoptium'), path.join(pf, 'Java'), path.join(pf, 'Temurin')]) {
-    if (!fs.existsSync(root)) continue
-    try {
-      for (const name of fs.readdirSync(root)) {
-        if (/2[1-9]|3\d/.test(name)) {
-          const j = path.join(root, name, 'bin', 'java.exe')
-          if (fs.existsSync(j)) candidates.push(j)
+    const mcDeltaDirs = [
+      path.join(localApp, 'Packages', 'Microsoft.4297127D64EC6_8wekyb3d8bbwe', 'LocalCache', 'Local', 'runtime', 'java-runtime-delta'),
+      path.join(pf86, 'Minecraft Launcher', 'runtime', 'java-runtime-delta')
+    ]
+    for (const d of mcDeltaDirs) {
+      const found = findJavaExeInDir(d, 4)
+      if (found) candidates.push(found)
+    }
+
+    for (const root of [path.join(pf, 'Eclipse Adoptium'), path.join(pf, 'Java'), path.join(pf, 'Temurin')]) {
+      if (!fs.existsSync(root)) continue
+      try {
+        for (const name of fs.readdirSync(root)) {
+          if (/2[1-9]|3\d/.test(name)) {
+            const j = path.join(root, name, 'bin', JAVA_BIN_NAME)
+            if (fs.existsSync(j)) candidates.push(j)
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
+  } else {
+    for (const root of ['/usr/lib/jvm', '/usr/local/lib/jvm', '/Library/Java/JavaVirtualMachines']) {
+      if (!fs.existsSync(root)) continue
+      try {
+        for (const name of fs.readdirSync(root)) {
+          if (/2[1-9]|3\d/.test(name)) {
+            const j1 = path.join(root, name, 'bin', 'java')
+            const j2 = path.join(root, name, 'Contents', 'Home', 'bin', 'java')
+            if (fs.existsSync(j1)) candidates.push(j1)
+            else if (fs.existsSync(j2)) candidates.push(j2)
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   for (const c of candidates) {
@@ -384,13 +404,15 @@ async function ensureJava21Binary(onProgress = null) {
   }
 
   const jreDir = path.join(CACHE_DIR, 'jre21')
-  const zipPath = path.join(CACHE_DIR, 'temurin-jre21-win64.zip')
-  const url = 'https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse'
+  const osSlug = IS_WIN ? 'windows' : (process.platform === 'darwin' ? 'mac' : 'linux')
+  const archSlug = process.arch === 'arm64' ? 'aarch64' : 'x64'
+  const archivePath = path.join(CACHE_DIR, IS_WIN ? 'temurin-jre21.zip' : 'temurin-jre21.tar.gz')
+  const url = `https://api.adoptium.net/v3/binary/latest/21/ga/${osSlug}/${archSlug}/jre/hotspot/normal/eclipse`
   let lastPct = -10
   state.world.phase = 'Descargando Java 21 portable (0%)...'
-  pushRingLog(state.world.logs, 'Java 21 no encontrado en el sistema. Descargando Java 21 portable (solo la primera vez)...')
+  pushRingLog(state.world.logs, `Java 21 no encontrado en el sistema. Descargando Java 21 portable (${osSlug}/${archSlug})...`)
   if (onProgress) onProgress(2, 'Descargando Java 21 portable (0%)...')
-  await downloadFile(url, zipPath, (pct) => {
+  await downloadFile(url, archivePath, (pct) => {
     if (pct - lastPct >= 5) {
       lastPct = pct
       state.world.phase = `Descargando Java 21 portable (${pct}%)...`
@@ -402,23 +424,53 @@ async function ensureJava21Binary(onProgress = null) {
   if (onProgress) onProgress(90, 'Extrayendo Java 21 portable...')
   if (!fs.existsSync(jreDir)) fs.mkdirSync(jreDir, { recursive: true })
   await new Promise((resolve, reject) => {
-    const ps = spawn('powershell.exe', [
-      '-NoProfile', '-Command',
-      `Expand-Archive -Path '${zipPath.replace(/'/g, "''")}' -DestinationPath '${jreDir.replace(/'/g, "''")}' -Force`
-    ], { windowsHide: true })
-    ps.on('error', reject)
-    ps.on('exit', (code) => {
-      try { fs.unlinkSync(zipPath) } catch (_) {}
+    const extractor = IS_WIN
+      ? spawn('powershell.exe', [
+          '-NoProfile', '-Command',
+          `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${jreDir.replace(/'/g, "''")}' -Force`
+        ], { windowsHide: true })
+      : spawn('tar', ['-xzf', archivePath, '-C', jreDir], { windowsHide: true })
+    extractor.on('error', reject)
+    extractor.on('exit', (code) => {
+      try { fs.unlinkSync(archivePath) } catch (_) {}
       if (code === 0) resolve()
       else reject(new Error(`No se pudo extraer Java 21 (código ${code})`))
     })
   })
 
-  const extracted = findJavaExeInDir(jreDir, 2)
-  if (!extracted) throw new Error('Se descargó Java 21 pero no se encontró bin/java.exe.')
+  const extracted = findJavaExeInDir(jreDir, 3)
+  if (!extracted) throw new Error(`Se descargó Java 21 pero no se encontró bin/${JAVA_BIN_NAME}.`)
   pushRingLog(state.world.logs, `[Java] Java 21 portable listo: ${extracted}`)
   if (onProgress) onProgress(100, 'Java 21 portable instalado')
   return extracted
+}
+
+async function ensureViaVersionJar(onProgress = null) {
+  ensureDirs()
+  const jarPath = path.join(CACHE_DIR, 'ViaVersion.jar')
+  if (fs.existsSync(jarPath) && fs.statSync(jarPath).size > 500 * 1024) {
+    if (onProgress) onProgress(100, 'ViaVersion (soporte 26.3) ya instalado')
+    return jarPath
+  }
+  state.world.phase = 'Consultando ViaVersion (soporte Minecraft 26.3)...'
+  pushRingLog(state.world.logs, state.world.phase)
+  if (onProgress) onProgress(10, 'Consultando última versión de ViaVersion...')
+  const versions = await fetchJson('https://api.modrinth.com/v2/project/viaversion/version?loaders=%5B%22paper%22%5D')
+  const latest = Array.isArray(versions) ? versions.find((v) => v?.files?.[0]?.url) : null
+  const dlUrl = latest?.files?.[0]?.url || ''
+  if (!dlUrl) throw new Error('No se encontró descarga de ViaVersion en Modrinth')
+
+  let lastPct = -10
+  state.world.phase = 'Descargando ViaVersion (soporte 26.3)...'
+  await downloadFile(dlUrl, jarPath, (pct) => {
+    if (pct - lastPct >= 10) {
+      lastPct = pct
+      if (onProgress) onProgress(pct, `Descargando ViaVersion (${pct}%)...`)
+    }
+  })
+  pushRingLog(state.world.logs, `ViaVersion ${latest.version_number || ''} listo (compatibilidad 1.21.11 -> 26.3).`)
+  if (onProgress) onProgress(100, 'ViaVersion instalado')
+  return jarPath
 }
 
 async function ensurePaperJar(version = '1.21.11', onProgress = null) {
@@ -487,6 +539,8 @@ async function getSetupStatus(cfg) {
   const javaPath = findExistingJava21()
   const paperPath = path.join(CACHE_DIR, `paper-${worldVer}.jar`)
   const hasPaper = fs.existsSync(paperPath) && fs.statSync(paperPath).size > 5 * 1024 * 1024
+  const viaPath = path.join(CACHE_DIR, 'ViaVersion.jar')
+  const hasVia = fs.existsSync(viaPath) && fs.statSync(viaPath).size > 500 * 1024
   const sshInfo = await checkSshAvailable()
   const hasGeminiKey = Boolean(String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim())
 
@@ -498,7 +552,7 @@ async function getSetupStatus(cfg) {
       installed: Boolean(javaPath),
       autoInstall: true,
       sizeLabel: '~48 MB',
-      detail: javaPath ? 'Instalado' : 'Se descargará versión portable (no modifica Windows)'
+      detail: javaPath ? 'Instalado' : 'Se descargará versión portable (no modifica tu sistema)'
     },
     {
       id: 'papermc',
@@ -508,6 +562,15 @@ async function getSetupStatus(cfg) {
       autoInstall: true,
       sizeLabel: '~45 MB',
       detail: hasPaper ? 'Listo en caché' : 'Descarga oficial desde PaperMC API v3'
+    },
+    {
+      id: 'viaversion',
+      name: 'Plugin ViaVersion (Soporte 26.3)',
+      description: 'Permite entrar con Minecraft 26.1 / 26.2 / 26.3 y futuras versiones',
+      installed: hasVia,
+      autoInstall: true,
+      sizeLabel: '~5 MB',
+      detail: hasVia ? 'Listo en caché' : 'Descarga oficial desde Modrinth'
     },
     {
       id: 'ssh',
@@ -561,28 +624,42 @@ async function runGuidedSetupInstall() {
     const needJava = !findExistingJava21()
     const paperPath = path.join(CACHE_DIR, `paper-${worldVer}.jar`)
     const needPaper = !(fs.existsSync(paperPath) && fs.statSync(paperPath).size > 5 * 1024 * 1024)
+    const viaPath = path.join(CACHE_DIR, 'ViaVersion.jar')
+    const needVia = !(fs.existsSync(viaPath) && fs.statSync(viaPath).size > 500 * 1024)
 
     if (needJava) {
-      pushRingLog(state.setup.logs, '[1/2] Descargando e instalando Java 21 portable...')
+      pushRingLog(state.setup.logs, '[1/3] Descargando e instalando Java 21 portable...')
       await ensureJava21Binary((pct, label) => {
         state.setup.phase = label
-        state.setup.progress = needPaper ? Math.round(pct * 0.55) : Math.round(pct)
+        state.setup.progress = Math.round(pct * 0.45)
       })
-      pushRingLog(state.setup.logs, '[1/2] Java 21 portable instalado correctamente.')
+      pushRingLog(state.setup.logs, '[1/3] Java 21 portable instalado correctamente.')
     } else {
-      pushRingLog(state.setup.logs, '[1/2] Java 21 ya está instalado.')
-      state.setup.progress = 55
+      pushRingLog(state.setup.logs, '[1/3] Java 21 ya está instalado.')
+      state.setup.progress = 45
     }
 
     if (needPaper) {
-      pushRingLog(state.setup.logs, `[2/2] Descargando servidor PaperMC ${worldVer}...`)
+      pushRingLog(state.setup.logs, `[2/3] Descargando servidor PaperMC ${worldVer}...`)
       await ensurePaperJar(worldVer, (pct, label) => {
         state.setup.phase = label
-        state.setup.progress = needJava ? 55 + Math.round(pct * 0.45) : Math.round(pct)
+        state.setup.progress = 45 + Math.round(pct * 0.4)
       })
-      pushRingLog(state.setup.logs, `[2/2] PaperMC ${worldVer} descargado correctamente.`)
+      pushRingLog(state.setup.logs, `[2/3] PaperMC ${worldVer} descargado correctamente.`)
     } else {
-      pushRingLog(state.setup.logs, `[2/2] PaperMC ${worldVer} ya está listo.`)
+      pushRingLog(state.setup.logs, `[2/3] PaperMC ${worldVer} ya está listo.`)
+      state.setup.progress = 85
+    }
+
+    if (needVia) {
+      pushRingLog(state.setup.logs, '[3/3] Descargando plugin ViaVersion (soporte Minecraft 26.3)...')
+      await ensureViaVersionJar((pct, label) => {
+        state.setup.phase = label
+        state.setup.progress = 85 + Math.round(pct * 0.15)
+      })
+      pushRingLog(state.setup.logs, '[3/3] ViaVersion instalado correctamente.')
+    } else {
+      pushRingLog(state.setup.logs, '[3/3] ViaVersion ya está listo.')
     }
 
     state.setup.progress = 100
@@ -599,15 +676,22 @@ async function runGuidedSetupInstall() {
 
 function startAutoPublicTunnel(localPort = 25565) {
   ensureDirs()
-  const askPassPath = path.join(CACHE_DIR, 'ssh_empty_pass.cmd')
-  try { fs.writeFileSync(askPassPath, '@echo.\r\n', 'utf8') } catch (_) {}
+  const askPassPath = path.join(CACHE_DIR, IS_WIN ? 'ssh_empty_pass.cmd' : 'ssh_empty_pass.sh')
+  try {
+    if (IS_WIN) {
+      fs.writeFileSync(askPassPath, '@echo.\r\n', 'utf8')
+    } else {
+      fs.writeFileSync(askPassPath, '#!/bin/sh\necho ""\n', { encoding: 'utf8', mode: 0o700 })
+      try { fs.chmodSync(askPassPath, 0o700) } catch (_) {}
+    }
+  } catch (_) {}
 
   pushRingLog(state.world.logs, '[Túnel] Generando IP pública automática (sin cuenta ni navegador)...')
   const sshProc = spawn('ssh', [
     '-p', '443',
     '-T',
     '-o', 'StrictHostKeyChecking=no',
-    '-o', 'UserKnownHostsFile=NUL',
+    '-o', `UserKnownHostsFile=${IS_WIN ? 'NUL' : '/dev/null'}`,
     '-o', 'PubkeyAuthentication=no',
     '-o', 'ServerAliveInterval=30',
     '-o', 'ServerAliveCountMax=3',
@@ -702,6 +786,15 @@ async function createAndStartWorld(params = {}) {
 
   const javaBin = await ensureJava21Binary()
   const jarPath = await ensurePaperJar(worldVersion)
+  try {
+    const viaJar = await ensureViaVersionJar()
+    const pluginsDir = path.join(worldDir, 'plugins')
+    if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true })
+    fs.copyFileSync(viaJar, path.join(pluginsDir, 'ViaVersion.jar'))
+    pushRingLog(state.world.logs, '[Plugins] ViaVersion instalado en plugins/ (acepta clientes 1.21.11 -> 26.3).')
+  } catch (err) {
+    pushRingLog(state.world.logs, `[Plugins] Aviso ViaVersion: ${err.message}`)
+  }
   fs.writeFileSync(path.join(worldDir, 'eula.txt'), 'eula=true\n', 'utf8')
   const props = [
     `level-name=${safeName}`,
