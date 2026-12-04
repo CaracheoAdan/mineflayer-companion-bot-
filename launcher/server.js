@@ -13,6 +13,7 @@ const DATA_DIR = path.join(os.homedir(), '.minecraft-bot-companion')
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json')
 const CACHE_DIR = path.join(DATA_DIR, 'cache')
 const WORLDS_DIR = path.join(DATA_DIR, 'worlds')
+const BACKUPS_DIR = path.join(DATA_DIR, 'backups')
 
 const DEFAULT_CONFIG = {
   host: '127.0.0.1',
@@ -28,11 +29,21 @@ const DEFAULT_CONFIG = {
   worldName: 'MiMundoBot',
   worldGamemode: 'survival',
   worldDifficulty: 'normal',
-  worldVersion: '1.21.11'
+  worldVersion: '1.21.11',
+  worldRamGb: 2,
+  worldPlugins: {
+    geyser: true,
+    skins: false,
+    essentials: false
+  },
+  botPersonality: 'amigable',
+  ttsEnabled: false,
+  discordWebhook: '',
+  serverProfiles: []
 }
 
 function ensureDirs() {
-  for (const dir of [DATA_DIR, CACHE_DIR, WORLDS_DIR]) {
+  for (const dir of [DATA_DIR, CACHE_DIR, WORLDS_DIR, BACKUPS_DIR]) {
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
   }
 }
@@ -192,7 +203,8 @@ const state = {
     phase: 'listo',
     error: '',
     logs: []
-  }
+  },
+  squad: []
 }
 
 function killProcTree(proc) {
@@ -272,6 +284,8 @@ async function startBotProcess(overrides = {}) {
     BOT_AUTH: String(cfg.auth || 'offline'),
     BOT_VERSION: String(cfg.version || 'auto'),
     GEMINI_API_KEY: String(cfg.geminiApiKey || ''),
+    BOT_PERSONALITY: String(cfg.botPersonality || 'amigable'),
+    DISCORD_WEBHOOK: String(cfg.discordWebhook || ''),
     ALLOW_TP: cfg.allowTp === false ? 'false' : 'true',
     ALLOWED_PLAYERS: String(cfg.allowedPlayers || ''),
     DASHBOARD_PORT: '3000',
@@ -443,6 +457,83 @@ async function ensureJava21Binary(onProgress = null) {
   pushRingLog(state.world.logs, `[Java] Java 21 portable listo: ${extracted}`)
   if (onProgress) onProgress(100, 'Java 21 portable instalado')
   return extracted
+}
+
+async function ensureExtraPluginJar(pluginKey) {
+  ensureDirs()
+  const pDir = path.join(CACHE_DIR, 'plugins')
+  if (!fs.existsSync(pDir)) fs.mkdirSync(pDir, { recursive: true })
+
+  const downloadFromModrinth = async (slug, fileName) => {
+    const dest = path.join(pDir, fileName)
+    if (fs.existsSync(dest) && fs.statSync(dest).size > 50 * 1024) return dest
+    const versions = await fetchJson(`https://api.modrinth.com/v2/project/${slug}/version?loaders=%5B%22paper%22%2C%22spigot%22%2C%22bukkit%22%5D`)
+    const latest = Array.isArray(versions) ? versions.find((v) => v?.files?.[0]?.url) : null
+    const dlUrl = latest?.files?.[0]?.url || ''
+    if (!dlUrl) throw new Error(`No se encontró ${slug} en Modrinth`)
+    await downloadFile(dlUrl, dest)
+    return dest
+  }
+
+  if (pluginKey === 'geyser') {
+    const gDest = path.join(pDir, 'Geyser-Spigot.jar')
+    const fDest = path.join(pDir, 'floodgate-spigot.jar')
+    if (!fs.existsSync(gDest) || fs.statSync(gDest).size < 500 * 1024) {
+      await downloadFile('https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot', gDest)
+    }
+    if (!fs.existsSync(fDest) || fs.statSync(fDest).size < 100 * 1024) {
+      await downloadFile('https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot', fDest)
+    }
+    return [gDest, fDest]
+  }
+  if (pluginKey === 'skins') {
+    return [await downloadFromModrinth('skinsrestorer', 'SkinsRestorer.jar')]
+  }
+  if (pluginKey === 'essentials') {
+    return [await downloadFromModrinth('essentialsx', 'EssentialsX.jar')]
+  }
+  return []
+}
+
+function sendDiscordWebhook(webhookUrl, title, description) {
+  const url = String(webhookUrl || '').trim()
+  if (!/^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\//i.test(url)) return
+  try {
+    const payload = JSON.stringify({
+      username: 'Minecraft Bot Companion',
+      embeds: [{ title: String(title), description: String(description), color: 0x007acc, timestamp: new Date().toISOString() }]
+    })
+    const u = new URL(url)
+    const req = https.request({
+      hostname: u.hostname,
+      path: u.pathname + u.search,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        'User-Agent': HTTP_USER_AGENT
+      }
+    }, (res) => { res.resume() })
+    req.on('error', () => {})
+    req.write(payload)
+    req.end()
+  } catch (_) {}
+}
+
+function getSystemMetrics() {
+  const totalMem = os.totalmem()
+  const freeMem = os.freemem()
+  const usedMem = totalMem - freeMem
+  const cpus = os.cpus() || []
+  return {
+    ramUsedGb: Number((usedMem / (1024 ** 3)).toFixed(1)),
+    ramTotalGb: Number((totalMem / (1024 ** 3)).toFixed(1)),
+    ramPct: Math.round((usedMem / totalMem) * 100),
+    cpuCount: cpus.length,
+    cpuModel: cpus[0]?.model || '',
+    worldRunning: state.world.running,
+    worldRamGb: Number(loadConfig().worldRamGb) || 2
+  }
 }
 
 async function ensureViaVersionJar(onProgress = null) {
@@ -720,6 +811,7 @@ function startAutoPublicTunnel(localPort = 25565) {
       state.world.publicIp = tcpMatch[1]
       state.world.playitClaimUrl = ''
       pushRingLog(state.world.logs, `[Túnel] ¡IP pública lista!: ${tcpMatch[1]}`)
+      sendDiscordWebhook(loadConfig().discordWebhook, 'Mundo en línea', `Mundo **${state.world.worldName}** listo.\nIP Pública: \`${tcpMatch[1]}\``)
     }
   }
   attachLineReader(sshProc.stdout, parseTunnelLine)
@@ -741,6 +833,283 @@ function startAutoPublicTunnel(localPort = 25565) {
       }
     }
   })
+}
+
+function listSavedWorlds() {
+  ensureDirs()
+  const worlds = []
+  let entries = []
+  try {
+    entries = fs.readdirSync(WORLDS_DIR, { withFileTypes: true })
+  } catch (_) {
+    return worlds
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue
+    const name = ent.name
+    const wDir = path.join(WORLDS_DIR, name)
+    let meta = {}
+    const metaPath = path.join(wDir, 'world-meta.json')
+    try {
+      if (fs.existsSync(metaPath)) {
+        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+      }
+    } catch (_) {}
+    let statMtime = 0
+    try { statMtime = fs.statSync(wDir).mtimeMs } catch (_) {}
+    const isActive = Boolean(state.world.running && state.world.worldName === name)
+    worlds.push({
+      name,
+      gamemode: meta.gamemode || 'survival',
+      difficulty: meta.difficulty || 'normal',
+      version: meta.version || '1.21.11',
+      allowTp: meta.allowTp !== false,
+      createdAt: meta.createdAt || statMtime,
+      lastPlayedAt: meta.lastPlayedAt || statMtime,
+      active: isActive,
+      phase: isActive ? state.world.phase : 'guardado'
+    })
+  }
+  worlds.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1
+    return (b.lastPlayedAt || 0) - (a.lastPlayedAt || 0)
+  })
+  return worlds
+}
+
+function deleteSavedWorld(rawName) {
+  ensureDirs()
+  const safeName = String(rawName || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  if (!safeName) throw new Error('Nombre de mundo inválido.')
+  const wDir = path.join(WORLDS_DIR, safeName)
+  const resolved = path.resolve(wDir)
+  if (!resolved.startsWith(path.resolve(WORLDS_DIR) + path.sep)) {
+    throw new Error('Ruta de mundo inválida.')
+  }
+  if (!fs.existsSync(resolved)) {
+    throw new Error('Ese mundo no existe.')
+  }
+  if (state.world.running && state.world.worldName === safeName) {
+    stopBotProcess()
+    stopWorldProcess()
+  }
+  fs.rmSync(resolved, { recursive: true, force: true })
+  return true
+}
+
+function listWorldBackups(rawName) {
+  ensureDirs()
+  const safeName = String(rawName || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  if (!safeName) return []
+  const bDir = path.join(BACKUPS_DIR, safeName)
+  if (!fs.existsSync(bDir)) return []
+  try {
+    return fs.readdirSync(bDir)
+      .filter((f) => f.endsWith('.zip') || f.endsWith('.tar.gz'))
+      .map((file) => {
+        const st = fs.statSync(path.join(bDir, file))
+        return { file, sizeBytes: st.size, createdAt: st.mtimeMs }
+      })
+      .sort((a, b) => b.createdAt - a.createdAt)
+  } catch (_) {
+    return []
+  }
+}
+
+async function createWorldBackup(rawName) {
+  ensureDirs()
+  const safeName = String(rawName || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  if (!safeName) throw new Error('Nombre de mundo inválido.')
+  const wDir = path.join(WORLDS_DIR, safeName)
+  if (!fs.existsSync(wDir)) throw new Error('Ese mundo no existe.')
+  const bDir = path.join(BACKUPS_DIR, safeName)
+  if (!fs.existsSync(bDir)) fs.mkdirSync(bDir, { recursive: true })
+
+  // Si está activo, pide a PaperMC guardar el mundo antes del snapshot
+  if (state.world.running && state.world.worldName === safeName && state.worldProc) {
+    try { state.worldProc.stdin.write('save-all flush\n') } catch (_) {}
+    await new Promise((r) => setTimeout(r, 1200))
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  const ext = IS_WIN ? 'zip' : 'tar.gz'
+  const fileName = `${safeName}_${stamp}.${ext}`
+  const destPath = path.join(bDir, fileName)
+
+  await new Promise((resolve, reject) => {
+    const proc = IS_WIN
+      ? spawn('powershell.exe', [
+          '-NoProfile', '-Command',
+          `Compress-Archive -Path '${path.join(wDir, '*').replace(/'/g, "''")}' -DestinationPath '${destPath.replace(/'/g, "''")}' -Force`
+        ], { windowsHide: true })
+      : spawn('tar', ['-czf', destPath, '-C', wDir, '.'], { windowsHide: true })
+    proc.on('error', reject)
+    proc.on('exit', (code) => {
+      if (code === 0 && fs.existsSync(destPath)) resolve()
+      else reject(new Error(`Error creando backup (código ${code})`))
+    })
+  })
+  return { file: fileName, backups: listWorldBackups(safeName) }
+}
+
+async function restoreWorldBackup(rawName, fileName) {
+  ensureDirs()
+  const safeName = String(rawName || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)
+  const safeFile = path.basename(String(fileName || ''))
+  if (!safeName || !safeFile) throw new Error('Parámetros de restauración inválidos.')
+  const srcPath = path.join(BACKUPS_DIR, safeName, safeFile)
+  if (!fs.existsSync(srcPath)) throw new Error('Backup no encontrado.')
+  const wDir = path.join(WORLDS_DIR, safeName)
+
+  if (state.world.running && state.world.worldName === safeName) {
+    stopBotProcess()
+    stopWorldProcess()
+    await new Promise((r) => setTimeout(r, 1500))
+  }
+  if (!fs.existsSync(wDir)) fs.mkdirSync(wDir, { recursive: true })
+
+  await new Promise((resolve, reject) => {
+    const proc = safeFile.endsWith('.zip') && IS_WIN
+      ? spawn('powershell.exe', [
+          '-NoProfile', '-Command',
+          `Expand-Archive -Path '${srcPath.replace(/'/g, "''")}' -DestinationPath '${wDir.replace(/'/g, "''")}' -Force`
+        ], { windowsHide: true })
+      : spawn('tar', ['-xzf', srcPath, '-C', wDir], { windowsHide: true })
+    proc.on('error', reject)
+    proc.on('exit', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`Error restaurando backup (código ${code})`))
+    })
+  })
+  return { ok: true }
+}
+
+function sendWorldServerCommand(cmd) {
+  if (!state.worldProc || !state.world.running) {
+    throw new Error('No hay ningún mundo PaperMC activo.')
+  }
+  const clean = String(cmd || '').replace(/[\r\n]+/g, ' ').trim()
+  if (!clean) throw new Error('Comando vacío.')
+  state.worldProc.stdin.write(clean + '\n')
+  pushRingLog(state.world.logs, `[CMD] > ${clean}`)
+  return true
+}
+
+function listSquadMembers() {
+  return state.squad.map((m) => ({
+    id: m.id,
+    username: m.username,
+    role: m.role,
+    slot: m.slot,
+    dashboardPort: m.dashboardPort,
+    running: Boolean(m.proc && !m.proc.killed),
+    startedAt: m.startedAt,
+    lastLog: m.logs[m.logs.length - 1] || ''
+  }))
+}
+
+function stopSquadMember(id) {
+  const idx = state.squad.findIndex((m) => m.id === id)
+  if (idx === -1) return false
+  const member = state.squad[idx]
+  if (member.proc) killProcTree(member.proc)
+  state.squad.splice(idx, 1)
+  return true
+}
+
+function stopAllSquadMembers() {
+  for (const m of state.squad) {
+    if (m.proc) killProcTree(m.proc)
+  }
+  state.squad = []
+}
+
+async function startSquadMember({ username, role = 'miner', worldName = '' } = {}) {
+  const cfg = loadConfig()
+  const apiKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
+  if (!apiKey) throw new Error('La Clave de IA Gemini es obligatoria para iniciar bots del escuadrón.')
+
+  if (!state.world.running || !state.worldProc) {
+    throw new Error('Primero debes iniciar uno de tus mundos en la pestaña "Mundos" para agregar bots del escuadrón.')
+  }
+  const activeWorld = state.world.worldName
+  if (worldName && worldName !== activeWorld) {
+    throw new Error(`El mundo "${worldName}" no está activo. Actualmente está activo "${activeWorld}".`)
+  }
+
+  const usedSlots = new Set(state.squad.map((m) => m.slot))
+  let slot = 1
+  while (usedSlots.has(slot)) slot++
+
+  const cleanUser = String(username || `Bot_${role}_${slot}`).replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16) || `Bot${slot}`
+  const dashPort = 3000 + slot
+  const host = '127.0.0.1'
+  const port = String(state.world.port || 25565)
+  const version = String(cfg.worldVersion || '1.21.11')
+  const botDataDir = path.join(WORLDS_DIR, activeWorld, `bot-data-${cleanUser}`)
+
+  const env = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    BOT_HOST: host,
+    BOT_PORT: port,
+    BOT_USERNAME: cleanUser,
+    BOT_AUTH: 'offline',
+    BOT_VERSION: version,
+    BOT_ROLE: String(role || 'miner'),
+    BOT_SLOT: String(slot),
+    GEMINI_API_KEY: apiKey,
+    ALLOW_TP: cfg.allowTp === false ? 'false' : 'true',
+    ALLOWED_PLAYERS: String(cfg.allowedPlayers || ''),
+    DASHBOARD_PORT: String(dashPort),
+    DASHBOARD_HOST: '0.0.0.0',
+    BOT_DATA_DIR: botDataDir
+  }
+
+  if (cfg.allowTp !== false && state.worldProc) {
+    try { state.worldProc.stdin.write(`op ${cleanUser}\n`) } catch (_) {}
+  }
+
+  const child = spawn(process.execPath, [path.join(ROOT_DIR, 'bot.js')], {
+    cwd: ROOT_DIR,
+    env,
+    windowsHide: true
+  })
+
+  const member = {
+    id: `${cleanUser}_${Date.now()}`,
+    username: cleanUser,
+    role: String(role || 'miner'),
+    slot,
+    dashboardPort: dashPort,
+    proc: child,
+    startedAt: Date.now(),
+    logs: []
+  }
+  state.squad.push(member)
+
+  attachLineReader(child.stdout, (l) => pushRingLog(member.logs, l, 40))
+  attachLineReader(child.stderr, (l) => pushRingLog(member.logs, `[ERR] ${l}`, 40))
+  child.on('error', (err) => pushRingLog(member.logs, `[ERR] ${err.message}`, 40))
+  child.on('exit', () => {
+    const idx = state.squad.indexOf(member)
+    if (idx !== -1) state.squad.splice(idx, 1)
+  })
+  return { id: member.id, username: cleanUser, role: member.role, slot, dashboardPort: dashPort }
+}
+
+async function checkGithubUpdates() {
+  const pkgPath = path.join(ROOT_DIR, 'package.json')
+  let localVersion = '1.0.0'
+  try { localVersion = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version || '1.0.0' } catch (_) {}
+  const latestCommit = await fetchJson('https://api.github.com/repos/CaracheoAdan/mineflayer-companion-bot-/commits/main')
+  return {
+    localVersion,
+    latestSha: String(latestCommit?.sha || '').slice(0, 7),
+    latestDate: latestCommit?.commit?.author?.date || '',
+    latestMessage: String(latestCommit?.commit?.message || '').split('\n')[0],
+    repoUrl: 'https://github.com/CaracheoAdan/mineflayer-companion-bot-'
+  }
 }
 
 function stopWorldProcess() {
@@ -768,6 +1137,8 @@ async function createAndStartWorld(params = {}) {
   const gamemode = ['survival', 'creative', 'adventure'].includes(params.worldGamemode) ? params.worldGamemode : (cfg.worldGamemode || 'survival')
   const difficulty = ['peaceful', 'easy', 'normal', 'hard'].includes(params.worldDifficulty) ? params.worldDifficulty : (cfg.worldDifficulty || 'normal')
   const worldVersion = String(params.worldVersion || cfg.worldVersion || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
+  const worldRamGb = Math.max(1, Math.min(16, Number(params.worldRamGb || cfg.worldRamGb || 2)))
+  const worldPlugins = { ...(cfg.worldPlugins || {}), ...(params.worldPlugins || {}) }
   const allowTp = params.allowTp !== undefined ? Boolean(params.allowTp) : Boolean(cfg.allowTp)
   const worldPort = 25565
 
@@ -776,6 +1147,8 @@ async function createAndStartWorld(params = {}) {
     phase: 'Preparando mundo...',
     worldName: safeName,
     port: worldPort,
+    bedrockEnabled: Boolean(worldPlugins.geyser),
+    bedrockPort: 19132,
     publicIp: '',
     playitClaimUrl: '',
     logs: []
@@ -783,17 +1156,59 @@ async function createAndStartWorld(params = {}) {
 
   const worldDir = path.join(WORLDS_DIR, safeName)
   if (!fs.existsSync(worldDir)) fs.mkdirSync(worldDir, { recursive: true })
+  try {
+    const metaPath = path.join(worldDir, 'world-meta.json')
+    let prevMeta = {}
+    if (fs.existsSync(metaPath)) {
+      prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+    }
+    fs.writeFileSync(metaPath, JSON.stringify({
+      name: safeName,
+      gamemode,
+      difficulty,
+      version: worldVersion,
+      allowTp,
+      createdAt: prevMeta.createdAt || Date.now(),
+      lastPlayedAt: Date.now()
+    }, null, 2), 'utf8')
+  } catch (_) {}
 
   const javaBin = await ensureJava21Binary()
   const jarPath = await ensurePaperJar(worldVersion)
+  const pluginsDir = path.join(worldDir, 'plugins')
+  if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true })
   try {
     const viaJar = await ensureViaVersionJar()
-    const pluginsDir = path.join(worldDir, 'plugins')
-    if (!fs.existsSync(pluginsDir)) fs.mkdirSync(pluginsDir, { recursive: true })
     fs.copyFileSync(viaJar, path.join(pluginsDir, 'ViaVersion.jar'))
     pushRingLog(state.world.logs, '[Plugins] ViaVersion instalado en plugins/ (acepta clientes 1.21.11 -> 26.3).')
   } catch (err) {
     pushRingLog(state.world.logs, `[Plugins] Aviso ViaVersion: ${err.message}`)
+  }
+
+  for (const [key, enabled] of Object.entries(worldPlugins)) {
+    if (!enabled) continue
+    try {
+      state.world.phase = `Instalando plugin ${key}...`
+      const jars = await ensureExtraPluginJar(key)
+      for (const j of jars) {
+        fs.copyFileSync(j, path.join(pluginsDir, path.basename(j)))
+      }
+      if (key === 'geyser') {
+        const geyserCfgDir = path.join(pluginsDir, 'Geyser-Spigot')
+        const geyserCfgPath = path.join(geyserCfgDir, 'config.yml')
+        if (!fs.existsSync(geyserCfgDir)) fs.mkdirSync(geyserCfgDir, { recursive: true })
+        if (fs.existsSync(geyserCfgPath)) {
+          try {
+            let yml = fs.readFileSync(geyserCfgPath, 'utf8')
+            yml = yml.replace(/auth-type:\s*\w+/i, 'auth-type: floodgate')
+            fs.writeFileSync(geyserCfgPath, yml, 'utf8')
+          } catch (_) {}
+        }
+      }
+      pushRingLog(state.world.logs, `[Plugins] ${key} instalado correctamente.`)
+    } catch (err) {
+      pushRingLog(state.world.logs, `[Plugins] Aviso ${key}: ${err.message}`)
+    }
   }
   fs.writeFileSync(path.join(worldDir, 'eula.txt'), 'eula=true\n', 'utf8')
   const props = [
@@ -809,10 +1224,10 @@ async function createAndStartWorld(params = {}) {
   ].join('\n') + '\n'
   fs.writeFileSync(path.join(worldDir, 'server.properties'), props, 'utf8')
 
-  state.world.phase = 'Iniciando servidor PaperMC...'
-  pushRingLog(state.world.logs, `Arrancando servidor en ${worldDir}...`)
+  state.world.phase = `Iniciando servidor PaperMC (${worldRamGb} GB RAM)...`
+  pushRingLog(state.world.logs, `Arrancando servidor en ${worldDir} con ${worldRamGb} GB RAM...`)
 
-  const mcProc = spawn(javaBin, ['-Xms1G', '-Xmx2G', '-jar', jarPath, '--nogui'], {
+  const mcProc = spawn(javaBin, [`-Xms${Math.min(1, worldRamGb)}G`, `-Xmx${worldRamGb}G`, '-jar', jarPath, '--nogui'], {
     cwd: worldDir,
     windowsHide: true
   })
@@ -1084,7 +1499,12 @@ const server = http.createServer(async (req, res) => {
         worldName: body.worldName !== undefined ? String(body.worldName).trim() || 'MiMundoBot' : cfg.worldName,
         worldGamemode: body.worldGamemode !== undefined ? String(body.worldGamemode) : cfg.worldGamemode,
         worldDifficulty: body.worldDifficulty !== undefined ? String(body.worldDifficulty) : cfg.worldDifficulty,
-        worldVersion: body.worldVersion !== undefined ? String(body.worldVersion).trim() || '1.21.11' : (cfg.worldVersion || '1.21.11')
+        worldVersion: body.worldVersion !== undefined ? String(body.worldVersion).trim() || '1.21.11' : (cfg.worldVersion || '1.21.11'),
+        worldRamGb: body.worldRamGb !== undefined ? Math.max(1, Math.min(16, Number(body.worldRamGb) || 2)) : (cfg.worldRamGb || 2),
+        worldPlugins: body.worldPlugins && typeof body.worldPlugins === 'object' ? { ...(cfg.worldPlugins || {}), ...body.worldPlugins } : (cfg.worldPlugins || {}),
+        botPersonality: body.botPersonality !== undefined ? String(body.botPersonality) : (cfg.botPersonality || 'amigable'),
+        ttsEnabled: body.ttsEnabled !== undefined ? Boolean(body.ttsEnabled) : Boolean(cfg.ttsEnabled),
+        discordWebhook: body.discordWebhook !== undefined ? String(body.discordWebhook).trim() : (cfg.discordWebhook || '')
       }
       if (body.clearApiKey) next.geminiApiKey = ''
       else if (body.geminiApiKey && String(body.geminiApiKey).trim()) next.geminiApiKey = String(body.geminiApiKey).trim()
@@ -1116,6 +1536,8 @@ const server = http.createServer(async (req, res) => {
       },
       world: {
         ...state.world,
+        bedrockEnabled: Boolean(state.world.bedrockEnabled),
+        bedrockAddress: `${lanIp}:${state.world.bedrockPort || 19132}`,
         lanAddress: `${lanIp}:${state.world.port}`,
         logs: state.world.logs.slice(-80)
       }
@@ -1204,6 +1626,135 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'GET' && pathname === '/api/system/metrics') {
+    return sendJson(res, 200, getSystemMetrics())
+  }
+
+  if (req.method === 'GET' && pathname === '/api/profiles') {
+    const list = Array.isArray(cfg.serverProfiles) ? cfg.serverProfiles : []
+    return sendJson(res, 200, { profiles: list })
+  }
+
+  if (req.method === 'POST' && pathname === '/api/profiles') {
+    try {
+      const body = await readJsonBody(req)
+      const list = Array.isArray(cfg.serverProfiles) ? [...cfg.serverProfiles] : []
+      const host = String(body.host || '').trim()
+      if (!host) return sendJson(res, 400, { error: 'IP del servidor requerida.' })
+      const name = String(body.name || host).trim().slice(0, 32)
+      const entry = {
+        id: String(body.id || `srv_${Date.now()}`),
+        name,
+        host,
+        port: Number(body.port) || 25565,
+        username: String(body.username || 'Gemini').trim() || 'Gemini',
+        version: String(body.version || 'auto'),
+        auth: String(body.auth || 'offline')
+      }
+      const existingIdx = list.findIndex((p) => p.name.toLowerCase() === name.toLowerCase() || (p.host === entry.host && p.port === entry.port))
+      if (existingIdx >= 0) list[existingIdx] = entry
+      else list.unshift(entry)
+      saveConfig({ ...cfg, serverProfiles: list.slice(0, 20) })
+      return sendJson(res, 200, { ok: true, profiles: list.slice(0, 20) })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/profiles/delete') {
+    try {
+      const body = await readJsonBody(req)
+      const list = (Array.isArray(cfg.serverProfiles) ? cfg.serverProfiles : []).filter((p) => p.id !== body.id)
+      saveConfig({ ...cfg, serverProfiles: list })
+      return sendJson(res, 200, { ok: true, profiles: list })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/worlds') {
+    return sendJson(res, 200, { worlds: listSavedWorlds() })
+  }
+
+  if (req.method === 'POST' && pathname === '/api/worlds/delete') {
+    try {
+      const body = await readJsonBody(req)
+      deleteSavedWorld(body.worldName)
+      return sendJson(res, 200, { ok: true, worlds: listSavedWorlds() })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/worlds/backups') {
+    const name = urlObj.searchParams.get('worldName') || ''
+    return sendJson(res, 200, { backups: listWorldBackups(name) })
+  }
+
+  if (req.method === 'POST' && pathname === '/api/worlds/backup') {
+    try {
+      const body = await readJsonBody(req)
+      const resB = await createWorldBackup(body.worldName)
+      return sendJson(res, 200, { ok: true, ...resB })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/worlds/restore') {
+    try {
+      const body = await readJsonBody(req)
+      await restoreWorldBackup(body.worldName, body.file)
+      return sendJson(res, 200, { ok: true })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/world/command') {
+    try {
+      const body = await readJsonBody(req)
+      sendWorldServerCommand(body.command)
+      return sendJson(res, 200, { ok: true })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/squad') {
+    return sendJson(res, 200, { squad: listSquadMembers() })
+  }
+
+  if (req.method === 'POST' && pathname === '/api/squad/start') {
+    try {
+      const body = await readJsonBody(req)
+      const member = await startSquadMember(body)
+      return sendJson(res, 200, { ok: true, member, squad: listSquadMembers() })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/api/squad/stop') {
+    try {
+      const body = await readJsonBody(req)
+      if (body.all) stopAllSquadMembers()
+      else stopSquadMember(body.id)
+      return sendJson(res, 200, { ok: true, squad: listSquadMembers() })
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message })
+    }
+  }
+
+  if (req.method === 'GET' && pathname === '/api/updates/check') {
+    try {
+      const info = await checkGithubUpdates()
+      return sendJson(res, 200, info)
+    } catch (err) {
+      return sendJson(res, 500, { error: err.message })
+    }
+  }
+
   if (req.method === 'POST' && pathname === '/api/world/stop') {
     stopWorldProcess()
     return sendJson(res, 200, { ok: true })
@@ -1214,6 +1765,7 @@ const server = http.createServer(async (req, res) => {
 
 function cleanupAll() {
   stopBotProcess()
+  stopAllSquadMembers()
   stopWorldProcess()
   if (state.viaProxyProc) killProcTree(state.viaProxyProc)
 }

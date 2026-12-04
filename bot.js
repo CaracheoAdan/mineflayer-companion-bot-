@@ -45,6 +45,22 @@ const BOT_CONFIG = {
 }
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || ''
+const BOT_PERSONALITY = String(process.env.BOT_PERSONALITY || 'amigable').toLowerCase()
+const DISCORD_WEBHOOK = String(process.env.DISCORD_WEBHOOK || '').trim()
+
+function sendBotDiscordAlert(title, description) {
+  if (!/^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\//i.test(DISCORD_WEBHOOK)) return
+  try {
+    fetch(DISCORD_WEBHOOK, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: BOT_CONFIG.username || 'Gemini Bot',
+        embeds: [{ title: String(title), description: String(description), color: 0x22c55e, timestamp: new Date().toISOString() }]
+      })
+    }).catch(() => {})
+  } catch (_) {}
+}
 const ALLOWED_PLAYERS = new Set(
   String(process.env.ALLOWED_PLAYERS || '')
     .split(',')
@@ -520,26 +536,79 @@ async function autoBootstrapFreshBot() {
   }
 
   const inv = () => bot.inventory.items()
+  const hasStoneOrBetterPick = inv().some((i) => ['stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name))
   const hasIronOrBetterPick = inv().some((i) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name))
   const foodCount = inv()
     .filter((i) => Boolean(bot.registry?.foodsByName?.[i.name]) && !['rotten_flesh', 'spider_eye', 'pufferfish', 'poisonous_potato'].includes(i.name))
     .reduce((a, b) => a + b.count, 0)
 
-  // Solo pico de hierro (o mejor) es obligatorio; comida solo si tiene 0 y hambre < 14
-  if (hasIronOrBetterPick && (foodCount >= 1 || bot.food >= 14)) {
-    lastBootstrapAt = Date.now()
-    return
-  }
-
-  lastBootstrapAt = Date.now()
-  console.log(`[Bootstrap] ${bot.username} buscando lo obligatorio (pico hierro+=${hasIronOrBetterPick}, comida=${foodCount})...`)
-  bot.chat('Preparando pico de hierro y comida...')
-
-  // 1. Saca de cofres cercanos: iron_block, iron_ingot, madera/tablones, palos y comida
   const chestIds = ['chest', 'trapped_chest', 'barrel']
     .map((n) => bot.registry.blocksByName?.[n]?.id)
     .filter((id) => id !== undefined)
   const rawChestPositions = bot.findBlocks({ matching: chestIds, maxDistance: 24, count: 80 })
+
+  // En base existente con cofres: busca pico de hierro+; en mundo nuevo sin cofres: basta tener herramientas de piedra+
+  if (rawChestPositions.length > 0) {
+    if (hasIronOrBetterPick && (foodCount >= 1 || bot.food >= 14)) {
+      lastBootstrapAt = Date.now()
+      return
+    }
+  } else {
+    if (hasStoneOrBetterPick && (foodCount >= 2 || bot.food >= 14)) {
+      lastBootstrapAt = Date.now()
+      return
+    }
+  }
+
+  lastBootstrapAt = Date.now()
+
+  // ===== MODO MUNDO NUEVO DESDE CERO (SIN COFRES) =====
+  if (rawChestPositions.length === 0) {
+    console.log(`[Bootstrap] Mundo nuevo sin cofres: iniciando supervivencia desde cero (madera -> piedra -> herramientas -> comida)...`)
+    bot.chat('Mundo nuevo desde cero: talando madera y fabricando mis primeras herramientas...')
+
+    // 1. Tala madera -> pico de madera -> mina piedra -> pico de piedra
+    await ensurePickaxeAtAllCosts(1).catch(() => false)
+    if (!isBotConnected()) return
+
+    // 2. Si le falta espada, hacha u horno, consigue piedra/madera y los craftea
+    const countCobble = () => inv().filter((i) => i.name === 'cobblestone' || i.name === 'cobbled_deepslate').reduce((a, b) => a + b.count, 0)
+    const needSword = !inv().some((i) => i.name.endsWith('_sword'))
+    const needAxe = !inv().some((i) => i.name.endsWith('_axe'))
+    const needFurnace = !inv().some((i) => i.name === 'furnace')
+    if ((needSword || needAxe || needFurnace) && countCobble() < 13 && getBestPickaxeTierNow() >= 0) {
+      await startMiningTask('piedra', SEARCH_PRESETS.piedra, 14, { preserveToken: true }).catch(() => {})
+    }
+    if (!isBotConnected()) return
+    if (!inv().some((i) => i.name.endsWith('_sword'))) {
+      await survival.craftItem('stone_sword', 1, null).catch(() => {})
+    }
+    if (!inv().some((i) => i.name.endsWith('_axe'))) {
+      await survival.craftItem('stone_axe', 1, null).catch(() => {})
+    }
+    if (!inv().some((i) => i.name === 'furnace') && countCobble() >= 8) {
+      await survival.craftItem('furnace', 1, null).catch(() => {})
+    }
+
+    // 3. Si no tiene comida, caza un poco para sobrevivir el día 1
+    const foodNow = inv()
+      .filter((i) => Boolean(bot.registry?.foodsByName?.[i.name]) && !['rotten_flesh', 'spider_eye', 'pufferfish', 'poisonous_potato'].includes(i.name))
+      .reduce((a, b) => a + b.count, 0)
+    if (foodNow < 3 && isBotConnected()) {
+      await gathering.startHuntFoodTask(3).catch(() => {})
+    }
+
+    await equipBestArmorAndOffhand()
+    await equipBestWeapon()
+    console.log(`[Bootstrap] ¡${bot.username} listo desde cero con herramientas básicas y comida!`)
+    bot.chat('¡Listo desde cero! Ya hice mis herramientas básicas y conseguí recursos.')
+    return
+  }
+
+  console.log(`[Bootstrap] ${bot.username} revisando cofres de la base (pico hierro+=${hasIronOrBetterPick}, comida=${foodCount})...`)
+  bot.chat('Preparando pico de hierro y comida...')
+
+  // 1. Saca de cofres cercanos: iron_block, iron_ingot, madera/tablones, palos y comida
   // Deduplica cofres dobles para no abrir el mismo cofre dos veces y cubrir los 50+ cofres de la base rápido
   const chestPositions = []
   const seenDouble = new Set()
@@ -626,9 +695,14 @@ async function autoBootstrapFreshBot() {
     }
   }
 
-  // 3. Si le falta pico de hierro, intenta craftearlo rápido; luego equipa lo que tenga y se pone a chambear
+  // 3. Si le falta pico de hierro y tiene lingotes, lo craftea; si no tiene ningún pico, se hace uno desde cero
+  const ironIngotsNow = inv().filter((i) => i.name === 'iron_ingot').reduce((a, b) => a + b.count, 0)
   if (!inv().some((i) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(i.name))) {
-    await survival.craftItem('iron_pickaxe', 1, null).catch(() => {})
+    if (ironIngotsNow >= 3) {
+      await survival.craftItem('iron_pickaxe', 1, null).catch(() => {})
+    } else if (getBestPickaxeTierNow() < 0) {
+      await ensurePickaxeAtAllCosts(1).catch(() => false)
+    }
   }
   await equipBestArmorAndOffhand()
   await equipBestWeapon()
@@ -1789,6 +1863,38 @@ async function startBaseWorkerMode() {
     await chests.depositInventorySmart(14, false)
     if (myToken !== taskCancelToken) return
     bot.chat('¡Listo vos! Terminé el mantenimiento de la base, vuelvo a modo guardia.')
+  } finally {
+    if (myToken === taskCancelToken) currentMode = 'guard'
+  }
+}
+
+async function startDragonCampaignMode() {
+  stopCurrentTasks('idle')
+  activeUserTask = { kind: 'autonomous', params: { campaign: 'dragon' }, label: 'campaña hasta el Dragón' }
+  const myToken = taskCancelToken
+  bot.chat('Campaña Dragón activada: Día 1 -> Hierro -> Diamante -> Nether -> End.')
+  sendBotDiscordAlert('Campaña Dragón iniciada', `${bot.username} inició la campaña completa de supervivencia hasta el Dragón del End.`)
+
+  try {
+    // Fase 1: Día 1 desde cero (madera, piedra, herramientas, comida)
+    await autoBootstrapFreshBot().catch(() => {})
+    if (myToken !== taskCancelToken || !isBotConnected()) return
+
+    // Fase 2-4: Progresión completa (hierro, escudo, armadura, diamantes, encantamientos)
+    const curr = learner.evaluateCurriculum(bot)
+    if (curr.progressPct < 75) {
+      bot.chat(`Campaña Dragón: progreso actual ${curr.progressPct}%. Equipándome hasta diamante...`)
+      await startAutonomousPlayMode()
+      if (myToken !== taskCancelToken || !isBotConnected()) return
+    }
+
+    // Fase 5: Portal al Nether si aún está en Overworld
+    const dim = bot.game ? String(bot.game.dimension) : 'overworld'
+    if (dim.includes('overworld')) {
+      bot.chat('Campaña Dragón: preparando portal al Nether...')
+      await builder.buildNetherPortal().catch(() => {})
+    }
+    sendBotDiscordAlert('Campaña Dragón: fase avanzada', `${bot.username} completó la preparación inicial y está listo para Nether/End.`)
   } finally {
     if (myToken === taskCancelToken) currentMode = 'guard'
   }
@@ -3245,6 +3351,11 @@ async function startFishingTask() {
     }
   }
 
+  // Al terminar cosecha/siembra, cría animales cercanos y cocina carne cruda automáticamente
+  if (myToken === taskCancelToken && isBotConnected()) {
+    await gathering.breedNearbyAnimals().catch(() => {})
+    await survival.smeltInNearestFurnace('comida').catch(() => {})
+  }
   if (myToken === taskCancelToken) currentMode = 'guard'
 }
 
@@ -3388,6 +3499,11 @@ async function startFarmingTask() {
     break
   }
 
+  // Al terminar cosecha/siembra, cría animales cercanos y cocina carne cruda automáticamente
+  if (myToken === taskCancelToken && isBotConnected()) {
+    await gathering.breedNearbyAnimals().catch(() => {})
+    await survival.smeltInNearestFurnace('comida').catch(() => {})
+  }
   if (myToken === taskCancelToken) currentMode = 'guard'
 }
 
@@ -4311,6 +4427,10 @@ async function handleChatMessage(username, rawMessage, fromQueue = false) {
   if (/(que has aprendido|tu memoria|que sabes|aprendizaje|progreso|curr[ií]culo)/.test(text)) {
     const curr = learner.evaluateCurriculum(bot)
     bot.chat(`Progreso: ${curr.progressPct}% (Siguiente meta: ${curr.nextGoal.title}). ${memory.formatLearnedSummaryForChat()}`)
+    return
+  }
+  if (/(campana dragon|campaña dragon|speedrun|mata al dragon|matar al dragon|sobrevivir hasta el dragon|ir al dragon)/.test(text)) {
+    startDragonCampaignMode()
     return
   }
   if (/(juega solo|aprende solo|modo autonomo|haz tu vida|juega por tu cuenta)/.test(text)) {
