@@ -5,6 +5,7 @@ const { startLauncherServer, cleanupAll, PORT } = require('../launcher/server')
 
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache')
 app.commandLine.appendSwitch('disk-cache-size', '0')
+app.commandLine.appendSwitch('disable-features', 'SkiaGraphite')
 
 process.on('uncaughtException', (err) => {
   console.error('[Electron] Error no capturado (controlado):', err && err.stack ? err.stack : err)
