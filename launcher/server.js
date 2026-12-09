@@ -229,48 +229,139 @@ function stopBotProcess() {
   state.botLastError = ''
 }
 
+function parseHostAndPort(rawHost, rawPort) {
+  let host = String(rawHost || '127.0.0.1').trim()
+  let port = Number(rawPort) || 25565
+  // Si el usuario pegó "servidor.com:34135" en el campo IP, separar automáticamente
+  const match = host.match(/^([^:\s]+):(\d{2,5})$/)
+  if (match) {
+    host = match[1]
+    port = Number(match[2])
+  }
+  return { host: host || '127.0.0.1', port }
+}
+
+function isUnsupportedMineflayerVersion(ver) {
+  const v = String(ver || '').trim().toLowerCase()
+  if (!v || v === 'auto' || v === 'false') return false
+  // Mineflayer soporta hasta 1.21.x; versiones 26.x / 1.22+ requieren ViaProxy
+  if (/^(2[6-9]|[3-9]\d)\./.test(v)) return true
+  const m = v.match(/^1\.(\d+)/)
+  if (m && Number(m[1]) >= 22) return true
+  return false
+}
+
+async function ensureViaProxyJar() {
+  ensureDirs()
+  const cached = path.join(CACHE_DIR, 'ViaProxy.jar')
+  if (fs.existsSync(cached) && fs.statSync(cached).size > 5 * 1024 * 1024) return cached
+  try {
+    const localJars = fs.readdirSync(ROOT_DIR).filter((f) => /^ViaProxy.*\.jar$/i.test(f))
+    if (localJars.length) return path.join(ROOT_DIR, localJars[0])
+  } catch (_) {}
+
+  pushRingLog(state.botLogs, '[ViaProxy] Descargando ViaProxy automáticamente para traducir versión 26.x -> 1.21.11...')
+  const rel = await fetchJson('https://api.github.com/repos/ViaVersion/ViaProxy/releases/latest')
+  const asset = (rel?.assets || []).find((a) => a && a.name && /^ViaProxy-.*\.jar$/i.test(a.name) && !a.name.includes('sources'))
+  if (!asset || !asset.browser_download_url) {
+    throw new Error('No se encontró el .jar de ViaProxy en GitHub Releases.')
+  }
+  await downloadFile(asset.browser_download_url, cached)
+  pushRingLog(state.botLogs, `[ViaProxy] Descargado ${asset.name} correctamente.`)
+  return cached
+}
+
 async function ensureViaProxyIfRequested(cfg) {
-  if (!cfg.useViaProxy) return
-  const alreadyOpen = await isPortOpen('127.0.0.1', 25568)
-  if (alreadyOpen) {
-    pushRingLog(state.botLogs, 'ViaProxy ya activo en 127.0.0.1:25568.')
-    return
+  const needsVia = Boolean(cfg.useViaProxy) || isUnsupportedMineflayerVersion(cfg.version)
+  if (!needsVia) return { active: false }
+
+  const parsedTarget = parseHostAndPort(cfg.host, cfg.port)
+  const targetHost = parsedTarget.host
+  const targetPort = parsedTarget.port
+  const targetAddr = `${targetHost}:${targetPort}`
+
+  // Si ya hay un ViaProxy corriendo apuntando a otro servidor, reiniciarlo
+  if (state.viaProxyProc && state.viaProxyTarget !== targetAddr) {
+    killProcTree(state.viaProxyProc)
+    state.viaProxyProc = null
+    state.viaProxyTarget = ''
+    await waitForPortFree(25568, 4000)
   }
-  const jars = fs.readdirSync(ROOT_DIR).filter((f) => /^ViaProxy.*\.jar$/i.test(f))
-  if (!jars.length) {
-    pushRingLog(state.botLogs, 'Aviso: ViaProxy activado pero no se encontró ViaProxy*.jar en la carpeta.')
-    return
+
+  if (state.viaProxyProc && state.viaProxyTarget === targetAddr && await isPortOpen('127.0.0.1', 25568, 400)) {
+    pushRingLog(state.botLogs, `[ViaProxy] Ya activo en 127.0.0.1:25568 -> ${targetAddr}.`)
+    return { active: true, host: '127.0.0.1', port: 25568, version: '1.21.11' }
   }
-  pushRingLog(state.botLogs, `Iniciando ${jars[0]}...`)
-  const javaBin = findExistingJava21() || 'java'
-  const vp = spawn(javaBin, ['-jar', path.join(ROOT_DIR, jars[0])], {
-    cwd: ROOT_DIR,
+
+  const jarPath = await ensureViaProxyJar()
+  const vpDir = path.join(DATA_DIR, 'viaproxy')
+  if (!fs.existsSync(vpDir)) fs.mkdirSync(vpDir, { recursive: true })
+  const yml = [
+    'bind-address: 127.0.0.1:25568',
+    `target-address: ${targetAddr}`,
+    'target-version: Auto Detect (1.7+ servers)',
+    'connect-timeout: 10000',
+    'proxy-online-mode: false',
+    'auth-method: NONE',
+    'chat-signing: false'
+  ].join('\n') + '\n'
+  fs.writeFileSync(path.join(vpDir, 'viaproxy.yml'), yml, 'utf8')
+
+  const targetVersionArg = isUnsupportedMineflayerVersion(cfg.version)
+    ? String(cfg.version).trim()
+    : 'Auto Detect (1.7+ servers)'
+
+  pushRingLog(state.botLogs, `[ViaProxy] Iniciando puente 127.0.0.1:25568 -> ${targetAddr} (${targetVersionArg})...`)
+  const javaBin = await ensureJava21Binary().catch(() => findExistingJava21() || 'java')
+  const vp = spawn(javaBin, [
+    '-jar', jarPath, 'cli',
+    '--bind-address', '127.0.0.1:25568',
+    '--target-address', targetAddr,
+    '--target-version', targetVersionArg,
+    '--auth-method', 'NONE'
+  ], {
+    cwd: vpDir,
     windowsHide: true
   })
   vp.on('error', (err) => {
     pushRingLog(state.botLogs, `[ViaProxy] Error iniciando Java: ${err.message}`)
-    if (state.viaProxyProc === vp) state.viaProxyProc = null
+    if (state.viaProxyProc === vp) {
+      state.viaProxyProc = null
+      state.viaProxyTarget = ''
+    }
   })
   state.viaProxyProc = vp
+  state.viaProxyTarget = targetAddr
   attachLineReader(vp.stdout, (l) => pushRingLog(state.botLogs, `[ViaProxy] ${l}`))
   attachLineReader(vp.stderr, (l) => pushRingLog(state.botLogs, `[ViaProxy] ${l}`))
   vp.on('exit', () => {
-    if (state.viaProxyProc === vp) state.viaProxyProc = null
+    if (state.viaProxyProc === vp) {
+      state.viaProxyProc = null
+      state.viaProxyTarget = ''
+    }
   })
-  for (let i = 0; i < 20; i++) {
-    if (await isPortOpen('127.0.0.1', 25568, 500)) break
+  for (let i = 0; i < 30; i++) {
+    if (await isPortOpen('127.0.0.1', 25568, 500)) {
+      pushRingLog(state.botLogs, `[ViaProxy] Puente listo en 127.0.0.1:25568 -> ${targetAddr}.`)
+      return { active: true, host: '127.0.0.1', port: 25568, version: '1.21.11' }
+    }
     await new Promise((r) => setTimeout(r, 500))
   }
+  pushRingLog(state.botLogs, '[ViaProxy] Aviso: ViaProxy tardó en abrir el puerto 25568, intentando conectar...')
+  return { active: true, host: '127.0.0.1', port: 25568, version: '1.21.11' }
 }
 
 async function startBotProcess(overrides = {}) {
   stopBotProcess()
   const cfg = { ...loadConfig(), ...overrides }
+  const parsedAddr = parseHostAndPort(cfg.host, cfg.port)
+  cfg.host = parsedAddr.host
+  cfg.port = parsedAddr.port
   const effectiveKey = String(cfg.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
   if (!effectiveKey) {
     throw new Error('La Clave de IA Gemini es obligatoria para iniciar el bot.')
   }
-  await ensureViaProxyIfRequested(cfg)
+  const vp = await ensureViaProxyIfRequested(cfg)
 
   const isPackaged = Boolean(process.versions && process.versions.electron && !process.defaultApp)
   const botDataDir = overrides.botDataDir || (isPackaged ? path.join(DATA_DIR, 'bot-data') : '')
@@ -278,11 +369,11 @@ async function startBotProcess(overrides = {}) {
   const env = {
     ...process.env,
     ELECTRON_RUN_AS_NODE: '1',
-    BOT_HOST: String(cfg.host || '127.0.0.1'),
-    BOT_PORT: String(cfg.port || 25565),
+    BOT_HOST: vp.active ? vp.host : String(cfg.host || '127.0.0.1'),
+    BOT_PORT: vp.active ? String(vp.port) : String(cfg.port || 25565),
     BOT_USERNAME: String(cfg.username || 'Gemini'),
     BOT_AUTH: String(cfg.auth || 'offline'),
-    BOT_VERSION: String(cfg.version || 'auto'),
+    BOT_VERSION: vp.active ? vp.version : String(cfg.version || 'auto'),
     GEMINI_API_KEY: String(cfg.geminiApiKey || ''),
     BOT_PERSONALITY: String(cfg.botPersonality || 'amigable'),
     DISCORD_WEBHOOK: String(cfg.discordWebhook || ''),
@@ -296,7 +387,7 @@ async function startBotProcess(overrides = {}) {
   }
 
   state.botLastError = ''
-  pushRingLog(state.botLogs, `Iniciando ${env.BOT_USERNAME} -> ${env.BOT_HOST}:${env.BOT_PORT} (v=${env.BOT_VERSION})...`)
+  pushRingLog(state.botLogs, `Iniciando ${env.BOT_USERNAME} -> ${env.BOT_HOST}:${env.BOT_PORT} (v=${env.BOT_VERSION}${vp.active ? ', vía ViaProxy -> ' + cfg.host + ':' + cfg.port : ''})...`)
   const child = spawn(process.execPath, [path.join(ROOT_DIR, 'bot.js')], {
     cwd: ROOT_DIR,
     env,
@@ -304,11 +395,35 @@ async function startBotProcess(overrides = {}) {
   })
   state.botProc = child
   state.botStartedAt = Date.now()
+  state.botLaunchSeq = (state.botLaunchSeq || 0) + 1
+  const myLaunchSeq = state.botLaunchSeq
+  let autoViaFallbackTriggered = false
 
   const captureBotLine = (l, isErr = false) => {
     pushRingLog(state.botLogs, isErr ? `[ERR] ${l}` : l)
-    if (/(ECONNREFUSED|ENOTFOUND|ETIMEDOUT|kicked|Error en el bot|SyntaxError|Cannot find module)/i.test(l)) {
+    if (/(ECONNREFUSED|ENOTFOUND|ETIMEDOUT|kicked|Error en el bot|SyntaxError|Cannot find module|unsupported protocol version|No data available for version)/i.test(l)) {
       state.botLastError = String(l).trim().slice(0, 180)
+    }
+    const verMatch = String(l).match(/(?:No data available for version|unsupported protocol version:?)\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)/i)
+    const needsAutoVia = Boolean(verMatch) || /(No data available for version|unsupported protocol version|Outdated client|Outdated server|Incompatible client|incompatible protocol)/i.test(l)
+    if (!vp.active && !autoViaFallbackTriggered && needsAutoVia) {
+      autoViaFallbackTriggered = true
+      const detectedVer = verMatch ? verMatch[1] : cfg.version
+      pushRingLog(state.botLogs, `[Auto-Config] Versión incompatible (${detectedVer || 'nueva'}) detectada. Activando ViaProxy automáticamente (Java + puente -> 1.21.11)...`)
+      setTimeout(() => {
+        if (state.botLaunchSeq === myLaunchSeq) {
+          startBotProcess({
+            ...overrides,
+            host: cfg.host,
+            port: cfg.port,
+            version: detectedVer || cfg.version,
+            useViaProxy: true
+          }).catch((err) => {
+            state.botLastError = `Error activando ViaProxy: ${err.message}`
+            pushRingLog(state.botLogs, `[ERR] ${state.botLastError}`)
+          })
+        }
+      }, 250)
     }
   }
   attachLineReader(child.stdout, (l) => captureBotLine(l, false))
@@ -822,7 +937,6 @@ function startAutoPublicTunnel(localPort = 25565) {
   sshProc.on('exit', () => {
     if (state.playitProc === sshProc) {
       state.playitProc = null
-      // Si el mundo sigue corriendo (ej. expiró la sesión gratuita de 60 min), renueva el túnel solo
       if (state.world.running && state.worldProc) {
         pushRingLog(state.world.logs, '[Túnel] Renovando túnel público automáticamente...')
         setTimeout(() => {
@@ -925,7 +1039,6 @@ async function createWorldBackup(rawName) {
   const bDir = path.join(BACKUPS_DIR, safeName)
   if (!fs.existsSync(bDir)) fs.mkdirSync(bDir, { recursive: true })
 
-  // Si está activo, pide a PaperMC guardar el mundo antes del snapshot
   if (state.world.running && state.world.worldName === safeName && state.worldProc) {
     try { state.worldProc.stdin.write('save-all flush\n') } catch (_) {}
     await new Promise((r) => setTimeout(r, 1200))
@@ -1112,6 +1225,31 @@ async function checkGithubUpdates() {
   }
 }
 
+function isPortInUse(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const tester = net.createConnection({ port, host })
+    let settled = false
+    const done = (val) => {
+      if (settled) return
+      settled = true
+      try { tester.destroy() } catch (_) {}
+      resolve(val)
+    }
+    tester.once('connect', () => done(true))
+    tester.once('error', () => done(false))
+    setTimeout(() => done(false), 600)
+  })
+}
+
+async function waitForPortFree(port, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!(await isPortInUse(port))) return true
+    await new Promise((r) => setTimeout(r, 350))
+  }
+  return !(await isPortInUse(port))
+}
+
 function stopWorldProcess() {
   if (state.playitProc) {
     killProcTree(state.playitProc)
@@ -1129,18 +1267,65 @@ function stopWorldProcess() {
   state.world.playitClaimUrl = ''
 }
 
+async function stopWorldProcessAndWait(worldPort = 25565) {
+  stopBotProcess()
+  stopAllSquadMembers()
+  if (state.playitProc) {
+    killProcTree(state.playitProc)
+    state.playitProc = null
+  }
+  const ref = state.worldProc
+  state.worldProc = null
+  if (ref && !ref.killed) {
+    await new Promise((resolve) => {
+      let done = false
+      const finish = () => { if (!done) { done = true; resolve() } }
+      ref.once('exit', finish)
+      try { ref.stdin.write('stop\n') } catch (_) {}
+      setTimeout(() => {
+        if (!done) killProcTree(ref)
+      }, 3500)
+      setTimeout(finish, 6000)
+    })
+  }
+  state.world.running = false
+  state.world.phase = 'detenido'
+  state.world.publicIp = ''
+  state.world.playitClaimUrl = ''
+  await waitForPortFree(worldPort, 6000)
+}
+
+function resolveUniqueNewWorldName(baseSafeName) {
+  ensureDirs()
+  if (!fs.existsSync(path.join(WORLDS_DIR, baseSafeName))) return baseSafeName
+  for (let i = 2; i <= 99; i++) {
+    const candidate = `${baseSafeName.slice(0, 28)}_${i}`
+    if (!fs.existsSync(path.join(WORLDS_DIR, candidate))) return candidate
+  }
+  return `${baseSafeName.slice(0, 22)}_${Date.now().toString().slice(-6)}`
+}
+
 async function createAndStartWorld(params = {}) {
-  if (state.worldProc) stopWorldProcess()
+  const worldPort = 25565
+  await stopWorldProcessAndWait(worldPort)
+  if (await isPortInUse(worldPort)) {
+    throw new Error(`El puerto ${worldPort} sigue ocupado por otro servidor de Minecraft. Ciérralo antes de iniciar un mundo nuevo.`)
+  }
+
   const cfg = loadConfig()
   const rawName = String(params.worldName || cfg.worldName || 'MiMundoBot').trim()
-  const safeName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'MiMundoBot'
+  const baseSafeName = rawName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'MiMundoBot'
+  const isNewWorld = Boolean(params.isNew)
+  const safeName = isNewWorld ? resolveUniqueNewWorldName(baseSafeName) : baseSafeName
   const gamemode = ['survival', 'creative', 'adventure'].includes(params.worldGamemode) ? params.worldGamemode : (cfg.worldGamemode || 'survival')
   const difficulty = ['peaceful', 'easy', 'normal', 'hard'].includes(params.worldDifficulty) ? params.worldDifficulty : (cfg.worldDifficulty || 'normal')
   const worldVersion = String(params.worldVersion || cfg.worldVersion || '1.21.11').replace(/[^0-9.a-zA-Z-]/g, '') || '1.21.11'
   const worldRamGb = Math.max(1, Math.min(16, Number(params.worldRamGb || cfg.worldRamGb || 2)))
   const worldPlugins = { ...(cfg.worldPlugins || {}), ...(params.worldPlugins || {}) }
   const allowTp = params.allowTp !== undefined ? Boolean(params.allowTp) : Boolean(cfg.allowTp)
-  const worldPort = 25565
+  const customSeed = params.worldSeed !== undefined && String(params.worldSeed).trim() !== ''
+    ? String(params.worldSeed).trim().slice(0, 64)
+    : ''
 
   state.world = {
     running: true,
@@ -1155,19 +1340,24 @@ async function createAndStartWorld(params = {}) {
   }
 
   const worldDir = path.join(WORLDS_DIR, safeName)
+  const isFreshDir = !fs.existsSync(path.join(worldDir, safeName, 'level.dat'))
   if (!fs.existsSync(worldDir)) fs.mkdirSync(worldDir, { recursive: true })
+  let prevMeta = {}
+  const metaPath = path.join(worldDir, 'world-meta.json')
   try {
-    const metaPath = path.join(worldDir, 'world-meta.json')
-    let prevMeta = {}
     if (fs.existsSync(metaPath)) {
       prevMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
     }
+  } catch (_) {}
+  const effectiveSeed = customSeed || prevMeta.seed || (isFreshDir ? String(Math.floor(Math.random() * 8999999999999) + 1000000000000) : '')
+  try {
     fs.writeFileSync(metaPath, JSON.stringify({
       name: safeName,
       gamemode,
       difficulty,
       version: worldVersion,
       allowTp,
+      seed: effectiveSeed,
       createdAt: prevMeta.createdAt || Date.now(),
       lastPlayedAt: Date.now()
     }, null, 2), 'utf8')
@@ -1213,6 +1403,7 @@ async function createAndStartWorld(params = {}) {
   fs.writeFileSync(path.join(worldDir, 'eula.txt'), 'eula=true\n', 'utf8')
   const props = [
     `level-name=${safeName}`,
+    ...(effectiveSeed ? [`level-seed=${effectiveSeed}`] : []),
     `gamemode=${gamemode}`,
     `difficulty=${difficulty}`,
     `server-port=${worldPort}`,
@@ -1419,7 +1610,6 @@ const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url || '/', `http://127.0.0.1:${PORT}`)
   const pathname = urlObj.pathname
 
-  // Rutas estáticas (UI + PWA)
   if (req.method === 'GET' && pathname === '/') {
     const htmlPath = path.join(UI_DIR, 'index.html')
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -1477,7 +1667,6 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req)
       let parsedHost = body.host !== undefined ? String(body.host).trim() : cfg.host
       let parsedPort = body.port !== undefined ? Number(body.port) : cfg.port
-      // Si el usuario escribe "mi-server.com:25566" en un solo campo, separa IP y puerto automáticamente
       if (parsedHost && parsedHost.includes(':') && !parsedHost.startsWith('[')) {
         const parts = parsedHost.split(':')
         const maybePort = Number(parts[parts.length - 1])
@@ -1756,6 +1945,8 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && pathname === '/api/world/stop') {
+    stopBotProcess()
+    stopAllSquadMembers()
     stopWorldProcess()
     return sendJson(res, 200, { ok: true })
   }

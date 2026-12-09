@@ -704,7 +704,6 @@
       </div>
     </aside>
 
-  <!-- ASISTENTE DE BIENVENIDA E INSTALACIÓN -->
   <div id="setupOverlay" class="setup-overlay">
     <div class="setup-card">
       <div class="setup-hero">
@@ -757,7 +756,6 @@
   </div>
 
   <main id="mainPane">
-    <!-- 1. CONECTAR (LAYOUT ESCRITORIO 2 COLUMNAS) -->
     <section id="view-server" class="view active">
       <div class="desktop-grid">
         <div class="desktop-col">
@@ -879,7 +877,6 @@
       </div>
     </section>
 
-    <!-- 2. MUNDOS (CREAR ARRIBA A LA IZQUIERDA + MIS MUNDOS Y CONSOLA) -->
     <section id="view-world" class="view">
       <div class="desktop-grid">
         <div class="desktop-col">
@@ -1049,7 +1046,6 @@
       </div>
     </section>
 
-    <!-- 2.5 ESCUADRÓN MULTI-BOT -->
     <section id="view-squad" class="view">
       <div class="desktop-grid">
         <div class="desktop-col">
@@ -1104,7 +1100,6 @@
       </div>
     </section>
 
-    <!-- 3. CONTROL COMPLETO (CONSOLA DE OPERACIONES 7 PESTAÑAS) -->
     <section id="view-panel" class="view">
       <div class="full-console-wrap">
         <div class="full-console-bar">
@@ -1121,7 +1116,6 @@
         <iframe id="fullDashboardFrame" class="full-console-frame" src="about:blank" title="Consola Completa del Bot"></iframe>
       </div>
     </section>
-    <!-- 4. PERFIL Y PREFERENCIAS -->
     <section id="view-profile" class="view">
       <div class="desktop-grid even">
         <div class="desktop-col">
@@ -1726,6 +1720,7 @@
         method: 'POST',
         body: JSON.stringify({
           worldName: w.name,
+          isNew: false,
           worldGamemode: w.gamemode || 'survival',
           worldDifficulty: w.difficulty || 'normal',
           worldVersion: w.version || '1.21.11',
@@ -1923,6 +1918,7 @@
         method: 'POST',
         body: JSON.stringify({
           worldName: document.getElementById('worldName').value.trim() || 'MiMundoBot',
+          isNew: true,
           worldGamemode: document.getElementById('worldMode').value,
           worldDifficulty: 'normal',
           worldVersion: document.getElementById('worldVersion')?.value || '1.21.11',

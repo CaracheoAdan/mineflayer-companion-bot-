@@ -6,6 +6,7 @@
 # Dependencias de Node.js y builds de escritorio
 node_modules/
 dist/
+dist-installer/
 
 # Binarios, plugins y configuraciones locales de ViaProxy
 ViaProxy*.jar
@@ -23,6 +24,7 @@ memory.json
 waypoints.json
 active_build.json
 last_build.json
+build_history.json
 
 # Sistema operativo / editores
 .DS_Store
